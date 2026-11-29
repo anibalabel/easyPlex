@@ -258,8 +258,29 @@ export function presignPutObject(cfg, { key, expiresSeconds = 3600 } = {}) {
   return presignS3Url(cfg, { method: 'PUT', key, expiresSeconds });
 }
 
-export function presignGetObject(cfg, { key, method = 'GET', expiresSeconds = 3600 } = {}) {
-  return presignS3Url(cfg, { method: method === 'HEAD' ? 'HEAD' : 'GET', key, expiresSeconds });
+export function presignGetObject(
+  cfg,
+  { key, method = 'GET', responseContentType = '', expiresSeconds = 3600 } = {}
+) {
+  const normalizedMethod = method === 'HEAD' ? 'HEAD' : 'GET';
+  const queryParams = {};
+  if (normalizedMethod === 'GET' && responseContentType) {
+    queryParams['response-content-type'] = responseContentType;
+  }
+  return presignS3Url(cfg, { method: normalizedMethod, key, queryParams, expiresSeconds });
+}
+
+export async function headObjectR2(cfg, key) {
+  const url = presignGetObject(cfg, { key, method: 'HEAD', expiresSeconds: 300 });
+  const res = await fetch(url, { method: 'HEAD' });
+  return {
+    exists: res.status === 200,
+    status: res.status,
+    contentLength: Number(res.headers.get('content-length') || 0),
+    contentType: res.headers.get('content-type') || '',
+    etag: res.headers.get('etag') || '',
+    lastModified: res.headers.get('last-modified') || '',
+  };
 }
 
 export function presignUploadPart(cfg, { key, uploadId, partNumber, expiresSeconds = 7200 } = {}) {

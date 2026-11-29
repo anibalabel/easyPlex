@@ -38,6 +38,7 @@ import {
 import {
   getR2Config,
   guessVideoMimeType,
+  headObjectR2,
   presignGetObject,
   sanitizeServePath,
 } from '../../services/r2.js';
@@ -677,11 +678,52 @@ router.all(['/api/stream/:filename', '/api/video/serve/:filename', '/api/video/s
           candidates.push(`videos/${baseName}`);
         }
         for (const cand of candidates) {
-          const presigned = presignGetObject(r2Cfg, { key: cand, method, expiresSeconds: 3600 });
-          const hdrs = req.headers.range && method === 'GET' ? { Range: String(req.headers.range) } : undefined;
-          const r2Res = await fetch(presigned, { method, headers: hdrs });
+          const head = await headObjectR2(r2Cfg, cand);
+          if (!head.exists) continue;
+
+          const guessed = guessVideoMimeType(cand);
+          const effectiveMime =
+            head.contentType && head.contentType !== 'application/octet-stream' && head.contentType !== 'binary/octet-stream'
+              ? head.contentType
+              : guessed;
+          const isPlaylist = cand.toLowerCase().endsWith('.m3u8');
+
+          res.setHeader('Access-Control-Allow-Origin', '*');
+          res.setHeader('Access-Control-Expose-Headers', 'Accept-Ranges, Content-Length, Content-Range');
+
+          if (method === 'HEAD') {
+            res.status(200);
+            res.setHeader('Content-Type', effectiveMime);
+            res.setHeader('Accept-Ranges', 'bytes');
+            if (head.contentLength > 0) res.setHeader('Content-Length', String(head.contentLength));
+            if (head.etag) res.setHeader('ETag', head.etag);
+            if (head.lastModified) res.setHeader('Last-Modified', head.lastModified);
+            res.setHeader('Cache-Control', isPlaylist ? 'public, max-age=30' : 'public, max-age=3600');
+            return res.end();
+          }
+
+          // Large video files (> 20 MB) behind Node/LiteSpeed redirect 302 straight to presigned R2 URL
+          // with response-content-type override so LiteSpeed never hits 413 Request Entity Too Large
+          if (!isPlaylist && (head.contentLength === 0 || head.contentLength > 20 * 1024 * 1024)) {
+            const signedUrl = presignGetObject(r2Cfg, {
+              key: cand,
+              method: 'GET',
+              responseContentType: guessed !== 'application/octet-stream' ? guessed : effectiveMime,
+              expiresSeconds: 14400,
+            });
+            res.setHeader('Cache-Control', 'no-store');
+            return res.redirect(302, signedUrl);
+          }
+
+          const presigned = presignGetObject(r2Cfg, {
+            key: cand,
+            method: 'GET',
+            responseContentType: guessed !== 'application/octet-stream' ? guessed : '',
+            expiresSeconds: 3600,
+          });
+          const hdrs = req.headers.range ? { Range: String(req.headers.range) } : undefined;
+          const r2Res = await fetch(presigned, { method: 'GET', headers: hdrs });
           if (r2Res.status === 200 || r2Res.status === 206 || r2Res.status === 304) {
-            const guessed = guessVideoMimeType(cand);
             const r2Mime = r2Res.headers.get('content-type') || '';
             res.status(r2Res.status);
             res.setHeader('Content-Type', r2Mime && r2Mime !== 'application/octet-stream' ? r2Mime : guessed);
@@ -690,10 +732,8 @@ router.all(['/api/stream/:filename', '/api/video/serve/:filename', '/api/video/s
               const v = r2Res.headers.get(h);
               if (v) res.setHeader(h, v);
             }
-            res.setHeader('Cache-Control', cand.toLowerCase().endsWith('.m3u8') ? 'public, max-age=30' : 'public, max-age=3600');
-            res.setHeader('Access-Control-Allow-Origin', '*');
-            res.setHeader('Access-Control-Expose-Headers', 'Accept-Ranges, Content-Length, Content-Range');
-            if (method === 'HEAD' || !r2Res.body) return res.end();
+            res.setHeader('Cache-Control', isPlaylist ? 'public, max-age=30' : 'public, max-age=3600');
+            if (!r2Res.body) return res.end();
             return Readable.fromWeb(r2Res.body).pipe(res);
           }
         }

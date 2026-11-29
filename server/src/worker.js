@@ -162,7 +162,12 @@ async function handleWorkerServeVideo(request, env, url, ctx, nodeFallback) {
     }
 
     for (const candidateKey of candidates) {
-      const presignedUrl = presignGetObject(r2Cfg, { key: candidateKey, method, expiresSeconds: 3600 });
+      const presignedUrl = presignGetObject(r2Cfg, {
+        key: candidateKey,
+        method,
+        responseContentType: guessedMime !== 'application/octet-stream' ? guessedMime : '',
+        expiresSeconds: 3600,
+      });
       const reqHeaders = new Headers();
       if (rangeHeader && method === 'GET') {
         reqHeaders.set('Range', rangeHeader);

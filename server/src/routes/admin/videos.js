@@ -32,6 +32,7 @@ import {
   extractR2Key,
   getDirectoryForMediaType,
   getR2Config,
+  headObjectR2,
   isR2Configured,
   listObjectsR2,
   presignPutObject,
@@ -492,6 +493,14 @@ router.post('/admin/video/r2/complete', requirePermission('video_conversion.crea
       uploadId: req.body.upload_id,
       parts: req.body.parts,
     });
+  } else if (r2Cfg.enabled) {
+    const verify = await headObjectR2(r2Cfg, key);
+    if (!verify.exists) {
+      return res.status(422).json({
+        status: 422,
+        message: `Object "${key}" was not found in R2 after upload (HTTP ${verify.status}).`,
+      });
+    }
   }
 
   const result = await registerUploadedVideo({
@@ -617,9 +626,22 @@ router.post('/admin/videos/library/sync-r2', requirePermission('video_conversion
 
   const baseUrl = resolveRequestBaseUrl(req);
   const objects = await listObjectsR2(r2Cfg, { maxKeys: 1000, videosOnly: true });
-  const existingRows = await queryAll('SELECT file_key, stream_url FROM video_library');
+  const r2Keys = new Set(objects.map((o) => String(o.key || '').replace(/^\/+/, '')));
+  const existingRows = await queryAll('SELECT id, file_key, stream_url, storage FROM video_library');
   const existingKeys = new Set(existingRows.map((r) => String(r.file_key || '').replace(/^\/+/, '')));
   const existingUrls = new Set(existingRows.map((r) => String(r.stream_url || '').trim()));
+
+  let removed = 0;
+  if (objects.length < 950) {
+    for (const r of existingRows) {
+      const k = String(r.file_key || '').replace(/^\/+/, '');
+      if (r.storage === 'r2' && k && !r2Keys.has(k)) {
+        await execute('DELETE FROM video_library WHERE id = ?', [r.id]).catch(() => {});
+        existingKeys.delete(k);
+        removed += 1;
+      }
+    }
+  }
 
   let imported = 0;
   let skipped = 0;
@@ -672,9 +694,10 @@ router.post('/admin/videos/library/sync-r2', requirePermission('video_conversion
     status: 200,
     imported,
     skipped,
+    removed,
     total_r2_objects: objects.length,
-    message: imported
-      ? `Imported ${imported} video(s) from Cloudflare R2 bucket "${r2Cfg.bucket}".`
+    message: imported || removed
+      ? `Synced R2 bucket "${r2Cfg.bucket}": ${imported} imported, ${removed} missing removed.`
       : `All ${objects.length} R2 video(s) are already in your library.`,
   });
 });
