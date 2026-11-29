@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import api, { getErrorMessage } from '../../lib/api';
 import { useToast } from '../../contexts/ToastContext';
+import { useConfirm } from '../../contexts/ConfirmContext';
 import Modal from '../../components/shared/Modal';
 import Pagination from '../../components/shared/Pagination';
 
@@ -102,6 +103,7 @@ export function PlansSubscriptionsPage() {
   const [couponForm, setCouponForm] = useState({ code: '', usages_left: 50, details: 'Promo discount', expired_at: '' });
   const [couponModal, setCouponModal] = useState(false);
   const { toast } = useToast();
+  const confirm = useConfirm();
 
   const load = useCallback(async () => {
     try {
@@ -248,7 +250,12 @@ export function PlansSubscriptionsPage() {
                 <button
                   type="button"
                   onClick={async () => {
-                    if (!window.confirm(`Delete plan ${p.name}?`)) return;
+                    const ok = await confirm({
+                      title: 'Delete Plan',
+                      message: `Delete plan ${p.name}?`,
+                      confirmText: 'Delete Plan',
+                    });
+                    if (!ok) return;
                     await api.delete(`/admin/plans/destroy/${p.id}`);
                     load();
                   }}

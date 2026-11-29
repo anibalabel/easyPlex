@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Plus, Search, Pencil, Trash2, Users, Crown, Ban, CheckCircle, KeyRound, PackagePlus } from 'lucide-react';
 import api, { getErrorMessage } from '../../lib/api';
 import { useToast } from '../../contexts/ToastContext';
+import { useConfirm } from '../../contexts/ConfirmContext';
 import Modal from '../../components/shared/Modal';
 import Pagination from '../../components/shared/Pagination';
 
@@ -17,6 +18,7 @@ export default function UsersPage() {
   const [pkgTarget, setPkgTarget] = useState(null);
   const [selectedPlanId, setSelectedPlanId] = useState('');
   const { toast } = useToast();
+  const confirm = useConfirm();
 
   const load = useCallback(async () => {
     try {
@@ -196,7 +198,12 @@ export default function UsersPage() {
                         <button
                           type="button"
                           onClick={async () => {
-                            if (!window.confirm(`Delete user ${u.email}?`)) return;
+                            const ok = await confirm({
+                              title: 'Delete User',
+                              message: `Delete user ${u.email}?`,
+                              confirmText: 'Delete User',
+                            });
+                            if (!ok) return;
                             await api.delete(`/admin/users/${u.id}`);
                             load();
                           }}

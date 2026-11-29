@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Plus, Search, Pencil, Trash2, Radio, Play, Power, Crown } from 'lucide-react';
 import api, { getErrorMessage, resolveMediaImage } from '../../lib/api';
 import { useToast } from '../../contexts/ToastContext';
+import { useConfirm } from '../../contexts/ConfirmContext';
 import Modal from '../../components/shared/Modal';
 import Pagination from '../../components/shared/Pagination';
 import ImageInput from '../../components/shared/ImageInput';
@@ -36,6 +37,7 @@ export default function StreamingPage() {
   const [preview, setPreview] = useState(null);
   const [saving, setSaving] = useState(false);
   const { toast } = useToast();
+  const confirm = useConfirm();
 
   const load = useCallback(async () => {
     try {
@@ -81,7 +83,12 @@ export default function StreamingPage() {
   };
 
   const handleDelete = async (row) => {
-    if (!window.confirm(`Delete channel "${row.name}"?`)) return;
+    const ok = await confirm({
+      title: 'Delete Channel',
+      message: `Delete channel "${row.name}"?`,
+      confirmText: 'Delete Channel',
+    });
+    if (!ok) return;
     try {
       await api.delete(`/admin/livetv/destroy/${row.id}`);
       toast.success('Channel deleted');

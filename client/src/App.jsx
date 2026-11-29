@@ -4,6 +4,7 @@ import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { ThemeProvider } from './contexts/ThemeContext';
 import { LocaleProvider } from './contexts/LocaleContext';
 import { ToastProvider } from './contexts/ToastContext';
+import { ConfirmProvider } from './contexts/ConfirmContext';
 
 import AdminLayout from './components/layout/AdminLayout';
 import LoginPage from './pages/auth/LoginPage';
@@ -67,8 +68,9 @@ export default function App() {
     <ThemeProvider>
       <LocaleProvider>
         <ToastProvider>
-          <AuthProvider>
-            <BrowserRouter>
+          <ConfirmProvider>
+            <AuthProvider>
+              <BrowserRouter>
               <Routes>
                 <Route path="/login" element={<LoginPage />} />
                 <Route path="/register" element={<Navigate to="/login" replace />} />
@@ -131,7 +133,8 @@ export default function App() {
                 <Route path="*" element={<Navigate to="/admin" replace />} />
               </Routes>
             </BrowserRouter>
-          </AuthProvider>
+            </AuthProvider>
+          </ConfirmProvider>
         </ToastProvider>
       </LocaleProvider>
     </ThemeProvider>

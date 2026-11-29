@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Plus, Pencil, Trash2, Search, DownloadCloud, Tags, FolderKanban, Layers, Globe, ShieldCheck, Languages } from 'lucide-react';
 import api, { getErrorMessage, resolveMediaImage } from '../../lib/api';
 import { useToast } from '../../contexts/ToastContext';
+import { useConfirm } from '../../contexts/ConfirmContext';
 import Modal from '../../components/shared/Modal';
 import ImageInput from '../../components/shared/ImageInput';
 
@@ -102,6 +103,7 @@ export default function TaxonomyCrudPage({ kind }) {
   const [form, setForm] = useState({});
   const [fetching, setFetching] = useState(false);
   const { toast } = useToast();
+  const confirm = useConfirm();
 
   const load = useCallback(async () => {
     try {
@@ -252,7 +254,12 @@ export default function TaxonomyCrudPage({ kind }) {
                     <button
                       type="button"
                       onClick={async () => {
-                        if (!window.confirm('Delete this entry?')) return;
+                        const ok = await confirm({
+                          title: 'Delete Entry',
+                          message: 'Delete this entry?',
+                          confirmText: 'Delete',
+                        });
+                        if (!ok) return;
                         await api.delete(cfg.deleteUrl(item.id));
                         load();
                       }}

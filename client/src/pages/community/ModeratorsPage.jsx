@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Plus, Pencil, Trash2, Shield, History } from 'lucide-react';
 import api, { getErrorMessage } from '../../lib/api';
 import { useToast } from '../../contexts/ToastContext';
+import { useConfirm } from '../../contexts/ConfirmContext';
 import Modal from '../../components/shared/Modal';
 
 export default function ModeratorsPage() {
@@ -14,6 +15,7 @@ export default function ModeratorsPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [form, setForm] = useState({ name: '', email: '', password: '', user_id: '', permissions: [], active: 1 });
   const { toast } = useToast();
+  const confirm = useConfirm();
 
   const load = useCallback(async () => {
     try {
@@ -167,7 +169,12 @@ export default function ModeratorsPage() {
                     <button
                       type="button"
                       onClick={async () => {
-                        if (!window.confirm(`Revoke moderator access for ${m.name}?`)) return;
+                        const ok = await confirm({
+                          title: 'Revoke Moderator Access',
+                          message: `Revoke moderator access for ${m.name}?`,
+                          confirmText: 'Revoke Access',
+                        });
+                        if (!ok) return;
                         await api.delete(`/admin/moderators/${m.id}`);
                         load();
                       }}

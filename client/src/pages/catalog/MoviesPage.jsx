@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import api, { getErrorMessage } from '../../lib/api';
 import { useToast } from '../../contexts/ToastContext';
+import { useConfirm } from '../../contexts/ConfirmContext';
 import Modal from '../../components/shared/Modal';
 import Pagination from '../../components/shared/Pagination';
 import ImageInput from '../../components/shared/ImageInput';
@@ -73,6 +74,7 @@ export default function MoviesPage() {
   const [autoSub, setAutoSub] = useState({ enabled: 0, default_languages: '["en"]', apply_to_bulk_import: 1, apply_to_manual_add: 1, skip_if_exists: 1, max_subtitles_per_language: 1 });
   const linksSectionRef = useRef(null);
   const { toast } = useToast();
+  const confirm = useConfirm();
 
   const load = useCallback(async () => {
     try {
@@ -198,7 +200,12 @@ export default function MoviesPage() {
   };
 
   const handleDelete = async (movie) => {
-    if (!window.confirm(`Delete movie "${movie.title}"?`)) return;
+    const ok = await confirm({
+      title: 'Delete Movie',
+      message: `Delete movie "${movie.title}"?`,
+      confirmText: 'Delete Movie',
+    });
+    if (!ok) return;
     try {
       await api.delete(`/admin/movies/destroy/${movie.id}`);
       toast.success('Movie deleted');

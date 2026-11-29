@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Plus, Search, Pencil, Trash2, BookOpen, Star } from 'lucide-react';
 import api, { getErrorMessage, resolveMediaImage } from '../../lib/api';
 import { useToast } from '../../contexts/ToastContext';
+import { useConfirm } from '../../contexts/ConfirmContext';
 import Modal from '../../components/shared/Modal';
 import Pagination from '../../components/shared/Pagination';
 import ImageInput from '../../components/shared/ImageInput';
@@ -35,6 +36,7 @@ export default function MangasPage() {
   const [form, setForm] = useState(emptyManga());
   const [saving, setSaving] = useState(false);
   const { toast } = useToast();
+  const confirm = useConfirm();
 
   const load = useCallback(async () => {
     try {
@@ -70,7 +72,12 @@ export default function MangasPage() {
   };
 
   const handleDelete = async (id) => {
-    if (!window.confirm('Delete this manga entry?')) return;
+    const ok = await confirm({
+      title: 'Delete Manga',
+      message: 'Delete this manga entry?',
+      confirmText: 'Delete Manga',
+    });
+    if (!ok) return;
     try {
       await api.delete(`/admin/mangas/destroy/${id}`);
       toast.success('Manga deleted');

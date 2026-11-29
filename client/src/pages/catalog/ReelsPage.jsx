@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Plus, Pencil, Trash2, Clapperboard, ArrowUp, ArrowDown, Play, Eye, Heart, Upload } from 'lucide-react';
 import api, { getErrorMessage } from '../../lib/api';
 import { useToast } from '../../contexts/ToastContext';
+import { useConfirm } from '../../contexts/ConfirmContext';
 import Modal from '../../components/shared/Modal';
 import Pagination from '../../components/shared/Pagination';
 import ImageInput from '../../components/shared/ImageInput';
@@ -31,6 +32,7 @@ export default function ReelsPage() {
   const [mediaHits, setMediaHits] = useState([]);
   const [preview, setPreview] = useState(null);
   const { toast } = useToast();
+  const confirm = useConfirm();
 
   const load = useCallback(async () => {
     try {
@@ -102,7 +104,12 @@ export default function ReelsPage() {
   };
 
   const remove = async (id) => {
-    if (!window.confirm('Delete this reel?')) return;
+    const ok = await confirm({
+      title: 'Delete Reel',
+      message: 'Delete this reel?',
+      confirmText: 'Delete Reel',
+    });
+    if (!ok) return;
     await api.delete(`/admin/reels/destroy/${id}`);
     toast.success('Reel deleted');
     load();

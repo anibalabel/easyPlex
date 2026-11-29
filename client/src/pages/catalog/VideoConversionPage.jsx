@@ -20,6 +20,7 @@ import {
 import api, { getErrorMessage } from '../../lib/api';
 import { formatBytes, uploadVideoDirect } from '../../lib/r2Upload';
 import { useToast } from '../../contexts/ToastContext';
+import { useConfirm } from '../../contexts/ConfirmContext';
 import Pagination from '../../components/shared/Pagination';
 import PlayerPreviewModal from '../../components/shared/PlayerPreviewModal';
 
@@ -51,6 +52,7 @@ export default function VideoConversionPage() {
   const [mediaType, setMediaType] = useState('movie');
   const [quality, setQuality] = useState('Original');
   const { toast } = useToast();
+  const confirm = useConfirm();
 
   const load = useCallback(async () => {
     try {
@@ -151,7 +153,17 @@ export default function VideoConversionPage() {
   };
 
   const handleDeleteLibraryItem = async (item) => {
-    if (!window.confirm(`Delete "${item.title || item.original_name}" from library and storage?`)) return;
+    const ok = await confirm({
+      title: 'Delete Video File',
+      message: `Delete "${item.title || item.original_name}" from library and storage?`,
+      detail: item.movie_title
+        ? `Linked to "${item.movie_title}". Removing this file from Cloudflare R2 will stop stream links using this URL.`
+        : item.storage === 'r2'
+          ? 'This will also permanently remove the file from your Cloudflare R2 bucket.'
+          : '',
+      confirmText: 'Delete Video',
+    });
+    if (!ok) return;
     try {
       await api.delete(`/admin/videos/library/${item.id}`);
       toast.success('Video deleted');

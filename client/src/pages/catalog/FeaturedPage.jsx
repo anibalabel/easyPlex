@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Plus, Pencil, Trash2, Star, ArrowUp, ArrowDown, Sparkles, Eraser } from 'lucide-react';
 import api, { getErrorMessage, resolveMediaImage } from '../../lib/api';
 import { useToast } from '../../contexts/ToastContext';
+import { useConfirm } from '../../contexts/ConfirmContext';
 import Modal from '../../components/shared/Modal';
 import ImageInput from '../../components/shared/ImageInput';
 
@@ -29,6 +30,7 @@ export default function FeaturedPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [form, setForm] = useState(emptyFeatured());
   const { toast } = useToast();
+  const confirm = useConfirm();
 
   const load = useCallback(async () => {
     try {
@@ -87,7 +89,12 @@ export default function FeaturedPage() {
           <button
             type="button"
             onClick={async () => {
-              if (!window.confirm('Clear all featured items?')) return;
+              const ok = await confirm({
+                title: 'Clear Featured Items',
+                message: 'Clear all featured items?',
+                confirmText: 'Clear All',
+              });
+              if (!ok) return;
               await api.post('/admin/featured/clear-featured');
               load();
             }}

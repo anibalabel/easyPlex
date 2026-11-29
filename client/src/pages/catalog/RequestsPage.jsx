@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Inbox, CheckCircle2, XCircle, Trash2 } from 'lucide-react';
 import api, { getErrorMessage } from '../../lib/api';
 import { useToast } from '../../contexts/ToastContext';
+import { useConfirm } from '../../contexts/ConfirmContext';
 import Pagination from '../../components/shared/Pagination';
 
 export default function RequestsPage() {
@@ -10,6 +11,7 @@ export default function RequestsPage() {
   const [statusFilter, setStatusFilter] = useState('all');
   const [page, setPage] = useState(1);
   const { toast } = useToast();
+  const confirm = useConfirm();
 
   const load = useCallback(async () => {
     try {
@@ -42,7 +44,12 @@ export default function RequestsPage() {
   };
 
   const remove = async (id) => {
-    if (!window.confirm('Delete request?')) return;
+    const ok = await confirm({
+      title: 'Delete Request',
+      message: 'Delete request?',
+      confirmText: 'Delete Request',
+    });
+    if (!ok) return;
     await api.delete(`/admin/movie-requests/${id}`);
     load();
   };

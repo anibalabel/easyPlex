@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import api, { getErrorMessage } from '../../lib/api';
 import { useToast } from '../../contexts/ToastContext';
+import { useConfirm } from '../../contexts/ConfirmContext';
 import Modal from '../../components/shared/Modal';
 import Pagination from '../../components/shared/Pagination';
 import ImageInput from '../../components/shared/ImageInput';
@@ -70,6 +71,7 @@ export default function EpisodicCatalogPage({ kind = 'serie' }) {
   const [expandedPreviewSeason, setExpandedPreviewSeason] = useState(null);
 
   const { toast } = useToast();
+  const confirm = useConfirm();
 
   const load = useCallback(async () => {
     try {
@@ -248,7 +250,12 @@ export default function EpisodicCatalogPage({ kind = 'serie' }) {
   };
 
   const handleDelete = async (row) => {
-    if (!window.confirm(`Delete "${row.name}"?`)) return;
+    const ok = await confirm({
+      title: `Delete ${singular}`,
+      message: `Delete "${row.name}"?`,
+      confirmText: 'Delete',
+    });
+    if (!ok) return;
     try {
       await api.delete(`${apiBase}/destroy/${row.id}`);
       toast.success(`${singular} deleted`);
@@ -275,7 +282,12 @@ export default function EpisodicCatalogPage({ kind = 'serie' }) {
   };
 
   const handleDeleteSeason = async (seasonId) => {
-    if (!window.confirm('Delete this season and all its episodes?')) return;
+    const ok = await confirm({
+      title: 'Delete Season',
+      message: 'Delete this season and all its episodes?',
+      confirmText: 'Delete Season',
+    });
+    if (!ok) return;
     try {
       await api.delete(`${apiBase}/seasons/destroy/${seasonId}`);
       toast.success('Season deleted');
@@ -304,7 +316,12 @@ export default function EpisodicCatalogPage({ kind = 'serie' }) {
   };
 
   const handleDeleteEpisode = async (episodeId) => {
-    if (!window.confirm('Delete this episode?')) return;
+    const ok = await confirm({
+      title: 'Delete Episode',
+      message: 'Delete this episode?',
+      confirmText: 'Delete Episode',
+    });
+    if (!ok) return;
     try {
       await api.delete(`${apiBase}/episodes/destroy/${episodeId}`);
       toast.success('Episode deleted');
