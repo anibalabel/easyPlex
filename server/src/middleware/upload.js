@@ -11,6 +11,7 @@ import {
   getR2CandidateMediaKeys,
   getR2Config,
   getR2MediaKey,
+  putObjectR2,
 } from '../services/r2.js';
 
 // 1x1 transparent PNG fallback when branding assets haven't been uploaded yet
@@ -160,7 +161,7 @@ async function cleanupFixedStemVariants(folder, cleanName, fixedStem, r2Cfg, buc
   }
 }
 
-async function persistUploadedFile(subDir, filename, buffer, mimeType, options = {}) {
+export async function persistUploadedFile(subDir, filename, buffer, mimeType, options = {}) {
   const folder = ensureStorageDir(subDir);
   const cleanName = path.posix.basename(String(filename || 'file').replace(/\\/g, '/'));
   const resolvedMime = mimeType || guessMimeType(cleanName);
@@ -168,7 +169,7 @@ async function persistUploadedFile(subDir, filename, buffer, mimeType, options =
     ? 'public, max-age=300, must-revalidate'
     : 'public, max-age=31536000, immutable';
 
-  const r2Cfg = await getActiveR2Config();
+  const r2Cfg = options.r2Config || (await getActiveR2Config());
   if (r2Cfg.enabled) {
     await cleanupFixedStemVariants(folder, cleanName, options.fixedStem, r2Cfg, null);
     const key = getR2MediaKey(folder, cleanName);
@@ -258,7 +259,7 @@ function sendBinaryAsset(res, buffer, { contentType, cacheControl, etag = '', la
   return res.send(buffer);
 }
 
-export async function sendStoredFile(res, subDir, filename, fallbackFlag = null) {
+export async function sendStoredFile(res, subDir, filename, fallbackFlag = null, options = {}) {
   const folders = expandFolderAliases(subDir);
   const rawTarget = String(filename || '').trim();
   const safeName = path.posix.basename(rawTarget.replace(/\\/g, '/').split('?')[0]);
@@ -271,7 +272,7 @@ export async function sendStoredFile(res, subDir, filename, fallbackFlag = null)
 
   try {
     if (safeName) {
-      const r2Cfg = await getActiveR2Config();
+      const r2Cfg = options.r2Config || (await getActiveR2Config());
       if (r2Cfg.enabled) {
         const candidateKeys = [];
         for (const f of folders) {
