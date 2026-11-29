@@ -23,6 +23,7 @@ import {
 import { randomCode } from '../../services/crypto.js';
 import {
   abortMultipartUploadR2,
+  buildAppServeUrl,
   buildR2DeliveryUrl,
   buildR2ObjectKey,
   completeMultipartUploadR2,
@@ -39,6 +40,7 @@ import {
   putObjectR2,
   sanitizeVideoFilename,
 } from '../../services/r2.js';
+import { resolveRequestBaseUrl } from '../../services/playback.js';
 
 const MULTIPART_THRESHOLD_BYTES = 50 * 1024 * 1024;
 const DEFAULT_PART_SIZE_BYTES = 32 * 1024 * 1024;
@@ -288,7 +290,7 @@ async function storeBufferToActiveStorage({ req, buffer, originalName, mimeType,
       buffer,
       contentType: mimeType || 'video/mp4',
     });
-    const streamUrl = buildR2DeliveryUrl(r2Cfg, key, settings);
+    const streamUrl = buildAppServeUrl(resolveRequestBaseUrl(req), key);
     return {
       fileKey: key,
       streamUrl,
@@ -305,7 +307,7 @@ async function storeBufferToActiveStorage({ req, buffer, originalName, mimeType,
     });
     return {
       fileKey: `videos/${filename}`,
-      streamUrl: publicStorageUrl(req, '/api/stream/', filename),
+      streamUrl: buildAppServeUrl(resolveRequestBaseUrl(req), `videos/${filename}`),
       directory: 'videos',
       storage: 'local',
       bucket: 'STORAGE_BUCKET',
@@ -356,7 +358,8 @@ router.post('/admin/video/r2/presign', requirePermission('video_conversion.creat
   }
 
   const key = buildR2ObjectKey(mediaType, filename);
-  const publicUrl = buildR2DeliveryUrl(r2Cfg, key, settings);
+  const publicUrl = buildAppServeUrl(resolveRequestBaseUrl(req), key);
+  const r2DirectUrl = buildR2DeliveryUrl(r2Cfg, key, settings);
 
   if (fileSize > MULTIPART_THRESHOLD_BYTES) {
     const proxyMode = Boolean(req.body?.proxy_mode);
@@ -378,6 +381,7 @@ router.post('/admin/video/r2/presign', requirePermission('video_conversion.creat
       key,
       directory: getDirectoryForMediaType(mediaType),
       public_url: publicUrl,
+      r2_public_url: r2DirectUrl,
       bucket: r2Cfg.bucket,
       storage: 'r2',
       part_size: partSize,
@@ -397,6 +401,7 @@ router.post('/admin/video/r2/presign', requirePermission('video_conversion.creat
     key,
     directory: getDirectoryForMediaType(mediaType),
     public_url: publicUrl,
+    r2_public_url: r2DirectUrl,
     bucket: r2Cfg.bucket,
     storage: 'r2',
     has_worker_fallback: fileSize <= 95 * 1024 * 1024,
@@ -470,9 +475,9 @@ router.post('/admin/video/r2/complete', requirePermission('video_conversion.crea
   const settings = await getSettingsRow();
   const r2Cfg = getR2Config(settings);
 
-  const streamUrl =
-    String(req.body?.public_url || '').trim() ||
-    (r2Cfg.enabled && key ? buildR2DeliveryUrl(r2Cfg, key, settings) : '');
+  const streamUrl = key
+    ? buildAppServeUrl(resolveRequestBaseUrl(req), key)
+    : String(req.body?.public_url || '').trim();
 
   if (!key || !streamUrl) {
     return res.status(400).json({ status: 400, message: 'R2 object key and stream URL are required.' });
@@ -569,6 +574,7 @@ router.get('/admin/videos/library', requirePermission('video_conversion.view'), 
   }
   const whereSql = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
 
+  const baseUrl = resolveRequestBaseUrl(req);
   const paged = await paginateQuery({
     baseFrom: 'FROM video_library vl LEFT JOIN movies m ON m.id = vl.movie_id LEFT JOIN episodes e ON e.id = vl.episode_id',
     selectSql: 'vl.*, m.title AS movie_title, e.name AS episode_name',
@@ -577,6 +583,16 @@ router.get('/admin/videos/library', requirePermission('video_conversion.view'), 
     orderBySql: 'vl.id DESC',
     page,
     perPage,
+    mapRow: (row) => {
+      if (row.storage === 'r2' && row.file_key) {
+        return {
+          ...row,
+          raw_stream_url: row.stream_url,
+          stream_url: buildAppServeUrl(baseUrl, row.file_key),
+        };
+      }
+      return row;
+    },
   });
 
   const settings = await getSettingsRow();
@@ -588,7 +604,7 @@ router.get('/admin/videos/library', requirePermission('video_conversion.view'), 
 });
 
 // 5) Scan existing objects in R2 bucket and import missing videos into `video_library`
-router.post('/admin/videos/library/sync-r2', requirePermission('video_conversion.create'), async (_req, res) => {
+router.post('/admin/videos/library/sync-r2', requirePermission('video_conversion.create'), async (req, res) => {
   await ensureVideoLibraryTable();
   const settings = await getSettingsRow();
   const r2Cfg = getR2Config(settings);
@@ -599,6 +615,7 @@ router.post('/admin/videos/library/sync-r2', requirePermission('video_conversion
     });
   }
 
+  const baseUrl = resolveRequestBaseUrl(req);
   const objects = await listObjectsR2(r2Cfg, { maxKeys: 1000, videosOnly: true });
   const existingRows = await queryAll('SELECT file_key, stream_url FROM video_library');
   const existingKeys = new Set(existingRows.map((r) => String(r.file_key || '').replace(/^\/+/, '')));
@@ -610,7 +627,7 @@ router.post('/admin/videos/library/sync-r2', requirePermission('video_conversion
 
   for (const obj of objects) {
     const cleanKey = String(obj.key || '').replace(/^\/+/, '');
-    const streamUrl = buildR2DeliveryUrl(r2Cfg, cleanKey, settings);
+    const streamUrl = buildAppServeUrl(baseUrl, cleanKey);
     if (existingKeys.has(cleanKey) || existingUrls.has(streamUrl)) {
       skipped += 1;
       continue;

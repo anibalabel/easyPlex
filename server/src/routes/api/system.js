@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import express from 'express';
 import {
   execute,
@@ -34,6 +35,12 @@ import {
   resolveRequestBaseUrl,
   sanitizePublicSettings,
 } from '../../services/playback.js';
+import {
+  getR2Config,
+  guessVideoMimeType,
+  presignGetObject,
+  sanitizeServePath,
+} from '../../services/r2.js';
 
 const router = makeAsyncRouter(express.Router());
 
@@ -655,8 +662,46 @@ router.get(['/api/substitle/:filename', '/api/substitle/*'], (req, res) =>
 );
 router.get('/api/m3u/:filename', (req, res) => sendStoredFile(res, 'm3u', path.basename(req.params.filename)));
 router.get('/api/app-update/download', (_req, res) => sendStoredFile(res, 'apk', 'app-release.apk'));
-router.get(['/api/stream/:filename', '/api/video/serve/:filename', '/api/video/serve/*', '/api/video/:filename'], (req, res) => {
+router.all(['/api/stream/:filename', '/api/video/serve/:filename', '/api/video/serve/*', '/api/video/:filename'], async (req, res) => {
   const target = req.params.filename || req.params[0] || '';
+  const serveKey = sanitizeServePath(target);
+  if (serveKey) {
+    try {
+      const settings = await getSettingsRow();
+      const r2Cfg = getR2Config(settings);
+      if (r2Cfg.enabled) {
+        const method = req.method === 'HEAD' ? 'HEAD' : 'GET';
+        const candidates = [serveKey];
+        const baseName = path.posix.basename(serveKey);
+        if (baseName && baseName !== serveKey && !serveKey.includes('/')) {
+          candidates.push(`videos/${baseName}`);
+        }
+        for (const cand of candidates) {
+          const presigned = presignGetObject(r2Cfg, { key: cand, method, expiresSeconds: 3600 });
+          const hdrs = req.headers.range && method === 'GET' ? { Range: String(req.headers.range) } : undefined;
+          const r2Res = await fetch(presigned, { method, headers: hdrs });
+          if (r2Res.status === 200 || r2Res.status === 206 || r2Res.status === 304) {
+            const guessed = guessVideoMimeType(cand);
+            const r2Mime = r2Res.headers.get('content-type') || '';
+            res.status(r2Res.status);
+            res.setHeader('Content-Type', r2Mime && r2Mime !== 'application/octet-stream' ? r2Mime : guessed);
+            res.setHeader('Accept-Ranges', r2Res.headers.get('accept-ranges') || 'bytes');
+            for (const h of ['content-length', 'content-range', 'etag', 'last-modified']) {
+              const v = r2Res.headers.get(h);
+              if (v) res.setHeader(h, v);
+            }
+            res.setHeader('Cache-Control', cand.toLowerCase().endsWith('.m3u8') ? 'public, max-age=30' : 'public, max-age=3600');
+            res.setHeader('Access-Control-Allow-Origin', '*');
+            res.setHeader('Access-Control-Expose-Headers', 'Accept-Ranges, Content-Length, Content-Range');
+            if (method === 'HEAD' || !r2Res.body) return res.end();
+            return Readable.fromWeb(r2Res.body).pipe(res);
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[Video Serve R2 Fallback]', err?.message || err);
+    }
+  }
   return sendSafeSubpath(res, 'videos', target);
 });
 

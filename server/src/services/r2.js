@@ -3,6 +3,47 @@ import path from 'node:path';
 
 const VIDEO_EXT_RE = /\.(mp4|m3u8|mkv|webm|mov|avi|ts|m4v)$/i;
 
+const VIDEO_MIME_BY_EXT = {
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.m3u8': 'application/vnd.apple.mpegurl',
+  '.ts': 'video/mp2t',
+  '.m4s': 'video/iso.segment',
+  '.webm': 'video/webm',
+  '.mkv': 'video/x-matroska',
+  '.mov': 'video/quicktime',
+  '.avi': 'video/x-msvideo',
+};
+
+export function guessVideoMimeType(filePath = '') {
+  const clean = String(filePath || '').split('?')[0];
+  const ext = path.extname(clean).toLowerCase();
+  return VIDEO_MIME_BY_EXT[ext] || 'application/octet-stream';
+}
+
+export function sanitizeServePath(rawPath = '') {
+  let decoded = String(rawPath || '').trim();
+  try {
+    decoded = decodeURIComponent(decoded);
+  } catch {
+    // keep raw if malformed percent encoding
+  }
+  decoded = decoded.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (decoded.startsWith('storage/')) {
+    decoded = decoded.slice('storage/'.length);
+  }
+  if (!decoded || decoded.includes('\0') || decoded.split('/').some((seg) => seg === '..' || seg === '.')) {
+    return null;
+  }
+  return decoded;
+}
+
+export function buildAppServeUrl(baseUrl, key) {
+  const base = String(baseUrl || '').trim().replace(/\/+$/, '');
+  const cleanKey = encodeS3Key(key);
+  return base ? `${base}/api/video/serve/${cleanKey}` : `/api/video/serve/${cleanKey}`;
+}
+
 function hmacSha256(key, data) {
   return crypto.createHmac('sha256', key).update(data).digest();
 }
@@ -123,6 +164,11 @@ export function extractR2Key(value, cfg = null) {
   try {
     const parsed = new URL(raw);
     let p = decodeURIComponent(parsed.pathname).replace(/^\/+/, '');
+    if (p.startsWith('api/video/serve/')) {
+      p = p.slice('api/video/serve/'.length);
+    } else if (p.startsWith('api/stream/')) {
+      p = p.slice('api/stream/'.length);
+    }
     if (cfg?.bucket && p.startsWith(`${cfg.bucket}/`)) {
       p = p.slice(cfg.bucket.length + 1);
     }
@@ -210,6 +256,10 @@ function presignS3Url(cfg, { method = 'PUT', key, queryParams = {}, expiresSecon
  */
 export function presignPutObject(cfg, { key, expiresSeconds = 3600 } = {}) {
   return presignS3Url(cfg, { method: 'PUT', key, expiresSeconds });
+}
+
+export function presignGetObject(cfg, { key, method = 'GET', expiresSeconds = 3600 } = {}) {
+  return presignS3Url(cfg, { method: method === 'HEAD' ? 'HEAD' : 'GET', key, expiresSeconds });
 }
 
 export function presignUploadPart(cfg, { key, uploadId, partNumber, expiresSeconds = 7200 } = {}) {
