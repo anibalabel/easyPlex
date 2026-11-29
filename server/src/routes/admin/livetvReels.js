@@ -482,9 +482,11 @@ router.get('/admin/reels/episodes', requirePermission('reels.view'), async (req,
 
 router.post('/admin/reels/video/store', requirePermission('reels.edit'), uploadReelVideo.single('video'), (req, res) => {
   if (!req.file) return res.status(400).json({ status: 400, message: 'Video file required' });
+  const videoUrl = publicStorageUrl(req, '/api/reels/video/', req.file.filename);
   return res.json({
     status: 200,
-    video_url: publicStorageUrl(req, '/admin/reels/video/', req.file.filename),
+    video_url: videoUrl,
+    video_path: videoUrl,
     filename: req.file.filename,
   });
 });
@@ -493,7 +495,8 @@ router.post('/admin/reels/thumbnail/store', requirePermission('reels.edit'), upl
   if (!req.file) return res.status(400).json({ status: 400, message: 'Image file required' });
   return res.json({
     status: 200,
-    thumbnail_url: publicStorageUrl(req, '/admin/reels/thumbnail/', req.file.filename),
+    thumbnail_url: publicStorageUrl(req, '/api/reels/thumbnail/', req.file.filename),
+    thumbnail_path: publicStorageUrl(req, '/api/reels/thumbnail/', req.file.filename),
     filename: req.file.filename,
   });
 });

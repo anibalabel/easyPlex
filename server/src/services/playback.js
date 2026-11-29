@@ -140,6 +140,76 @@ export function buildDeliveryUrl(value, settings = null, { fallback = null, base
   return resolved;
 }
 
+const IMAGE_FIELDS_TO_NORMALIZE = [
+  'poster_path',
+  'backdrop_path',
+  'backdrop_path_tv',
+  'backposter',
+  'still_path',
+  'still_path_tv',
+  'profile_path',
+  'logo_path',
+  'minicover',
+  'thumbnail_url',
+  'avatar',
+  'serie_poster_path',
+  'serie_backdrop_path',
+  'anime_poster_path',
+  'anime_backdrop_path',
+];
+
+export function normalizeMediaImages(record, settings = null, baseUrl = env.appUrl) {
+  if (!record || typeof record !== 'object') return record;
+  if (Array.isArray(record)) {
+    return record.map((item) => normalizeMediaImages(item, settings, baseUrl));
+  }
+
+  const clone = { ...record };
+  for (const field of IMAGE_FIELDS_TO_NORMALIZE) {
+    if (typeof clone[field] === 'string' && clone[field].trim()) {
+      clone[field] = buildDeliveryUrl(clone[field], settings, { fallback: clone[field], baseUrl });
+    }
+  }
+
+  for (const listKey of [
+    'casts',
+    'casterslist',
+    'networks',
+    'networkslist',
+    'collections',
+    'belongs_to_collection',
+    'relateds',
+    'videos',
+    'downloads',
+  ]) {
+    if (Array.isArray(clone[listKey])) {
+      clone[listKey] = clone[listKey].map((entry) => normalizeMediaImages(entry, settings, baseUrl));
+    }
+  }
+
+  if (Array.isArray(clone.seasons)) {
+    clone.seasons = clone.seasons.map((season) => {
+      const sClone = normalizeMediaImages(season, settings, baseUrl);
+      if (Array.isArray(sClone?.episodes)) {
+        sClone.episodes = sClone.episodes.map((ep) => normalizeMediaImages(ep, settings, baseUrl));
+      }
+      return sClone;
+    });
+  }
+
+  for (const subKey of ['substitles', 'subtitles']) {
+    if (Array.isArray(clone[subKey])) {
+      clone[subKey] = clone[subKey].map((sub) =>
+        sub && typeof sub.link === 'string' && sub.link.trim()
+          ? { ...sub, link: buildDeliveryUrl(sub.link, settings, { fallback: sub.link, baseUrl }) }
+          : sub
+      );
+    }
+  }
+
+  return clone;
+}
+
 export function sanitizePublicSettings(row, { branding = null, colors = null, req = null } = {}) {
   if (!row) return {};
   const clone = { ...row };
@@ -198,17 +268,33 @@ function isRowActive(row) {
   return true;
 }
 
-export function serializeServerRow(row, { kind = 'movie', parentPremium = false, user = null, creditStatus = null, settings = null, baseUrl = env.appUrl } = {}) {
-  const userIsPremium = Boolean(Number(user?.premuim || 0));
-  const rowPremium = Boolean(Number(row.is_premium || 0));
-  const premiumRequired = rowPremium && !userIsPremium;
-
+function resolvePlaybackAccess(user, creditStatus, rowPremium, extraPremiumRequired = false) {
+  const isAdmin = Boolean(user && (user.is_admin || String(user.role || '').toLowerCase() === 'admin'));
+  const hasPremiumAccess = isAdmin || Boolean(Number(user?.premuim || 0));
   const creditsEnabled = Boolean(creditStatus?.credits_system_enabled && creditStatus?.is_credit_enabled);
   const creditsAmount = Number(creditStatus?.credits_required || 0);
   const alreadyUnlocked = Boolean(creditStatus?.already_unlocked);
-  const creditRequired = creditsEnabled && creditsAmount > 0 && !alreadyUnlocked ? creditsAmount : 0;
+  const hasCreditAccess = isAdmin || (creditsEnabled && alreadyUnlocked);
 
-  const blocked = premiumRequired || creditRequired > 0;
+  const premiumRequired = (rowPremium || extraPremiumRequired) && !hasPremiumAccess && !hasCreditAccess;
+  const creditRequired = !isAdmin && creditsEnabled && creditsAmount > 0 && !alreadyUnlocked ? creditsAmount : 0;
+  return {
+    userIsPremium: hasPremiumAccess,
+    alreadyUnlocked,
+    premiumRequired,
+    creditRequired,
+    blocked: premiumRequired || creditRequired > 0,
+  };
+}
+
+export function serializeServerRow(row, { kind = 'movie', parentPremium = false, user = null, creditStatus = null, settings = null, baseUrl = env.appUrl } = {}) {
+  const rowPremium = Boolean(Number(row.is_premium || 0));
+  const { userIsPremium, alreadyUnlocked, premiumRequired, creditRequired, blocked } = resolvePlaybackAccess(
+    user,
+    creditStatus,
+    rowPremium
+  );
+
   let message = null;
   if (premiumRequired) {
     message = 'Premium subscription required to access this server.';
@@ -259,17 +345,14 @@ export function serializeServerRow(row, { kind = 'movie', parentPremium = false,
 }
 
 export function serializeDownloadRow(row, { kind = 'movie', user = null, creditStatus = null, settings = null, baseUrl = env.appUrl } = {}) {
-  const userIsPremium = Boolean(Number(user?.premuim || 0));
   const rowPremium = Boolean(Number(row.is_premium || 0));
   const downloadPremOnly = Boolean(Number(settings?.download_premuim_only || 0));
-  const premiumRequired = (rowPremium || downloadPremOnly) && !userIsPremium;
-
-  const creditsEnabled = Boolean(creditStatus?.credits_system_enabled && creditStatus?.is_credit_enabled);
-  const creditsAmount = Number(creditStatus?.credits_required || 0);
-  const alreadyUnlocked = Boolean(creditStatus?.already_unlocked);
-  const creditRequired = creditsEnabled && creditsAmount > 0 && !alreadyUnlocked ? creditsAmount : 0;
-
-  const blocked = premiumRequired || creditRequired > 0;
+  const { alreadyUnlocked, premiumRequired, creditRequired, blocked } = resolvePlaybackAccess(
+    user,
+    creditStatus,
+    rowPremium,
+    downloadPremOnly
+  );
   const rawLink = row.link || '';
   const deliveryLink = blocked ? '' : buildDeliveryUrl(rawLink, settings, { fallback: rawLink, baseUrl });
 
@@ -311,7 +394,7 @@ export async function attachServers(mediaObj, { kind = 'movie', user = null, set
   const { table, fk } = getVideoTableForKind(kind);
   const rows = Array.isArray(mediaObj.videos)
     ? mediaObj.videos
-    : await queryAll(`SELECT * FROM ${table} WHERE ${fk} = ? ORDER BY sort_order ASC, id ASC`, [targetId]);
+    : await queryAll(`SELECT * FROM ${table} WHERE ${fk} = ? ORDER BY COALESCE(sort_order, position, id) ASC, id ASC`, [targetId]);
 
   const activeRows = rows.filter(isRowActive);
   const creditStatus = ['movie', 'series_episode', 'anime_episode', 'live_tv'].includes(cType)

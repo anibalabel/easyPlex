@@ -16,10 +16,7 @@ import {
   requireAdminOrModerator,
   requirePermission,
 } from '../../middleware/auth.js';
-import {
-  createDiskUpload,
-  publicStorageUrl,
-} from '../../middleware/upload.js';
+import { publicStorageUrl } from '../../middleware/upload.js';
 import { randomCode } from '../../services/crypto.js';
 import {
   abortMultipartUploadR2,
@@ -67,7 +64,6 @@ const rawVideoUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 95 * 1024 * 1024 },
 });
-const chunkUpload = createDiskUpload('video_chunks', { preserveExtension: true, maxSizeMb: 95 });
 
 function normalizeVideoFormat(filename) {
   const ext = path.extname(String(filename || '').split('?')[0]).replace('.', '').toLowerCase();
@@ -503,6 +499,7 @@ router.post('/admin/video/r2/complete', requirePermission('video_conversion.crea
     }
   }
 
+  const quals = parseQualityList(req.body?.qualities, req.body?.quality || 'Original');
   const result = await registerUploadedVideo({
     title: req.body?.title || '',
     originalName: req.body?.original_name || path.basename(key),
@@ -513,7 +510,8 @@ router.post('/admin/video/r2/complete', requirePermission('video_conversion.crea
     bucket: r2Cfg.bucket || req.body?.bucket || null,
     directory: getDirectoryForMediaType(req.body?.episode_id ? 'episode' : req.body?.type || 'movie'),
     mediaType: req.body?.episode_id ? 'episode' : req.body?.type || 'movie',
-    quality: req.body?.quality || 'Original',
+    quality: quals[0],
+    selectedQualities: quals,
     movieId: req.body?.movie_id ? Number(req.body.movie_id) : null,
     episodeId: req.body?.episode_id ? Number(req.body.episode_id) : null,
     autoAttach: Boolean(req.body?.auto_attach),
@@ -625,14 +623,31 @@ router.post('/admin/videos/library/sync-r2', requirePermission('video_conversion
   }
 
   const baseUrl = resolveRequestBaseUrl(req);
-  const objects = await listObjectsR2(r2Cfg, { maxKeys: 1000, videosOnly: true });
+  const rawObjects = await listObjectsR2(r2Cfg, { maxKeys: 5000, videosOnly: true });
+  const masterDirs = new Set(
+    rawObjects
+      .filter((o) => path.posix.basename(String(o.key || '')).toLowerCase() === 'master.m3u8')
+      .map((o) => path.posix.dirname(String(o.key || '').replace(/^\/+/, '')))
+  );
+  const objects = rawObjects.filter((o) => {
+    const cleanKey = String(o.key || '').replace(/^\/+/, '');
+    if (!cleanKey.toLowerCase().endsWith('.m3u8')) return true;
+    const base = path.posix.basename(cleanKey).toLowerCase();
+    if (base === 'master.m3u8') return true;
+    const dir = path.posix.dirname(cleanKey);
+    for (const mDir of masterDirs) {
+      if (dir === mDir || dir.startsWith(`${mDir}/`)) return false;
+    }
+    return true;
+  });
+
   const r2Keys = new Set(objects.map((o) => String(o.key || '').replace(/^\/+/, '')));
   const existingRows = await queryAll('SELECT id, file_key, stream_url, storage FROM video_library');
   const existingKeys = new Set(existingRows.map((r) => String(r.file_key || '').replace(/^\/+/, '')));
   const existingUrls = new Set(existingRows.map((r) => String(r.stream_url || '').trim()));
 
   let removed = 0;
-  if (objects.length < 950) {
+  if (!rawObjects.truncated) {
     for (const r of existingRows) {
       const k = String(r.file_key || '').replace(/^\/+/, '');
       if (r.storage === 'r2' && k && !r2Keys.has(k)) {
@@ -739,38 +754,125 @@ router.delete('/admin/videos/library/:id', requirePermission('video_conversion.d
 
 // ==================== COMPATIBILITY & DIRECT UPLOAD ROUTES ====================
 
-router.post('/admin/video/upload-chunk', requirePermission('video_conversion.create'), chunkUpload.single('chunk'), (req, res) => {
-  if (!req.file) return res.status(400).json({ status: 400, message: 'Chunk file is required' });
+function safeChunkUploadId(raw = '') {
+  const clean = String(raw || 'default').replace(/[^a-zA-Z0-9_-]/g, '');
+  return clean.slice(0, 80) || 'default';
+}
+
+function buildChunkFilename(uploadId, index) {
+  return `chunk_${safeChunkUploadId(uploadId)}_${String(Math.max(0, Number(index || 0))).padStart(6, '0')}.part`;
+}
+
+router.post('/admin/video/upload-chunk', requirePermission('video_conversion.create'), rawVideoUpload.single('chunk'), async (req, res) => {
+  if (!req.file?.buffer) return res.status(400).json({ status: 400, message: 'Chunk file is required' });
+  const uploadId = safeChunkUploadId(req.body?.upload_id);
+  const chunkIndex = Number(req.body?.chunk_index ?? req.body?.index ?? 0);
+  const filename = buildChunkFilename(uploadId, chunkIndex);
+
+  if (env.storageBucket) {
+    await env.storageBucket.put(`video_chunks/${filename}`, req.file.buffer, {
+      httpMetadata: { contentType: 'application/octet-stream' },
+    });
+  } else {
+    await ensureUploadedFilesTable();
+    const now = nowIso();
+    await execute(
+      `INSERT INTO uploaded_files (folder, filename, mime_type, size_bytes, content, created_at, updated_at)
+       VALUES (?, ?, 'application/octet-stream', ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE size_bytes = VALUES(size_bytes), content = VALUES(content), updated_at = VALUES(updated_at)`,
+      ['video_chunks', filename, req.file.buffer.length, req.file.buffer, now, now]
+    );
+  }
+
   return res.json({
     status: 200,
-    upload_id: req.body.upload_id || 'default',
-    chunk_index: Number(req.body.chunk_index || 0),
-    filename: req.file.filename,
+    success: true,
+    upload_id: uploadId,
+    chunk_index: chunkIndex,
+    filename,
     received: true,
   });
 });
 
 router.post('/admin/video/complete-chunked-upload', requirePermission('video_conversion.create'), async (req, res) => {
-  const filename = path.basename(String(req.body.filename || req.body.source_url || ''));
-  if (!filename) {
+  const originalName = path.basename(String(req.body?.filename || req.body?.source_url || ''));
+  if (!originalName) {
     return res.status(400).json({ status: 400, message: 'Uploaded filename is required.' });
   }
-  const streamUrl = publicStorageUrl(req, '/api/stream/', filename);
-  const quals = parseQualityList(req.body.qualities, req.body.quality || 'Original');
+
+  const uploadId = safeChunkUploadId(req.body?.upload_id);
+  const totalChunks = Number(req.body?.total || req.body?.total_chunks || 0);
+  const mediaType = req.body?.episode_id ? 'episode' : req.body?.type || 'movie';
+  const quals = parseQualityList(req.body?.qualities, req.body?.quality || 'Original');
+
+  if (totalChunks > 0) {
+    const chunkNames = Array.from({ length: totalChunks }, (_, idx) => buildChunkFilename(uploadId, idx));
+    const buffers = [];
+    if (env.storageBucket) {
+      for (const name of chunkNames) {
+        const obj = await env.storageBucket.get(`video_chunks/${name}`);
+        if (!obj) return res.status(404).json({ status: 404, message: `Missing upload chunk ${name}` });
+        buffers.push(Buffer.from(await obj.arrayBuffer()));
+      }
+      await Promise.all(chunkNames.map((name) => env.storageBucket.delete(`video_chunks/${name}`).catch(() => {})));
+    } else {
+      await ensureUploadedFilesTable();
+      for (const name of chunkNames) {
+        const row = await queryOne('SELECT content FROM uploaded_files WHERE folder = ? AND filename = ? LIMIT 1', [
+          'video_chunks',
+          name,
+        ]);
+        if (!row?.content) return res.status(404).json({ status: 404, message: `Missing upload chunk ${name}` });
+        buffers.push(Buffer.isBuffer(row.content) ? row.content : Buffer.from(row.content));
+      }
+      const ph = chunkNames.map(() => '?').join(',');
+      await execute(`DELETE FROM uploaded_files WHERE folder = ? AND filename IN (${ph})`, ['video_chunks', ...chunkNames]).catch(
+        () => {}
+      );
+    }
+
+    const assembled = Buffer.concat(buffers);
+    const stored = await storeBufferToActiveStorage({
+      req,
+      buffer: assembled,
+      originalName,
+      mimeType: req.body?.content_type || 'video/mp4',
+      mediaType,
+    });
+    const result = await registerUploadedVideo({
+      title: req.body?.title || '',
+      originalName,
+      fileKey: stored.fileKey,
+      streamUrl: stored.streamUrl,
+      fileSize: assembled.length,
+      storage: stored.storage,
+      bucket: stored.bucket,
+      directory: stored.directory,
+      mediaType,
+      quality: quals[0],
+      selectedQualities: quals,
+      movieId: req.body?.movie_id ? Number(req.body.movie_id) : null,
+      episodeId: req.body?.episode_id ? Number(req.body.episode_id) : null,
+      autoAttach: Boolean(req.body?.auto_attach),
+    });
+    return res.json({ status: 200, success: true, complete: true, message: 'Chunked upload completed', ...result });
+  }
+
+  const streamUrl = publicStorageUrl(req, '/api/stream/', originalName);
   const result = await registerUploadedVideo({
-    title: req.body.title || filename,
-    originalName: req.body.filename || filename,
-    fileKey: filename,
+    title: req.body?.title || originalName,
+    originalName,
+    fileKey: originalName,
     streamUrl,
-    fileSize: Number(req.body.file_size || 0),
+    fileSize: Number(req.body?.file_size || 0),
     storage: 'local',
     directory: 'videos',
-    mediaType: req.body.episode_id ? 'episode' : req.body.type || 'movie',
+    mediaType,
     quality: quals[0],
     selectedQualities: quals,
-    movieId: req.body.movie_id ? Number(req.body.movie_id) : null,
-    episodeId: req.body.episode_id ? Number(req.body.episode_id) : null,
-    autoAttach: Boolean(req.body.auto_attach),
+    movieId: req.body?.movie_id ? Number(req.body.movie_id) : null,
+    episodeId: req.body?.episode_id ? Number(req.body.episode_id) : null,
+    autoAttach: Boolean(req.body?.auto_attach),
   });
 
   return res.json({ status: 200, message: 'Upload registered', ...result });

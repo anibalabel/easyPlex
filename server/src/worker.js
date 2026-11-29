@@ -7,6 +7,7 @@ import { queryOne, runWithRequestDb } from './db/mysql.js';
 import { getUserWithPermissions } from './middleware/auth.js';
 import { verifyAuthToken } from './services/crypto.js';
 import {
+  buildR2VideoServeCandidates,
   getR2Config,
   guessVideoMimeType,
   presignGetObject,
@@ -140,7 +141,8 @@ async function handleWorkerServeVideo(request, env, url, ctx, nodeFallback) {
     return new Response(null, { status: 204, headers });
   }
 
-  const rawPart = url.pathname.replace(/^\/api\/(?:video\/serve|stream)\/?/, '');
+  const isReelVideo = url.pathname.startsWith('/api/reels/video/');
+  const rawPart = url.pathname.replace(/^\/api\/(?:video\/serve|stream|reels\/video|video)\/?/, '');
   const serveKey = sanitizeServePath(rawPart);
   if (!serveKey) {
     return jsonRes(404, { message: 'Video file not found.' });
@@ -154,12 +156,9 @@ async function handleWorkerServeVideo(request, env, url, ctx, nodeFallback) {
   const settings = await queryOne('SELECT * FROM settings ORDER BY id ASC LIMIT 1').catch(() => null);
   const r2Cfg = getR2Config(settings);
 
+  const candidates = buildR2VideoServeCandidates(serveKey, { isReelVideo });
+
   if (r2Cfg.enabled) {
-    const candidates = [serveKey];
-    const baseName = path.posix.basename(serveKey);
-    if (baseName && baseName !== serveKey && !serveKey.includes('/')) {
-      candidates.push(`videos/${baseName}`);
-    }
 
     for (const candidateKey of candidates) {
       const presignedUrl = presignGetObject(r2Cfg, {
@@ -268,7 +267,10 @@ export default {
 
     if (
       (request.method === 'GET' || request.method === 'HEAD' || request.method === 'OPTIONS') &&
-      (pathname.startsWith('/api/video/serve/') || pathname.startsWith('/api/stream/'))
+      (pathname.startsWith('/api/video/serve/') ||
+        pathname.startsWith('/api/video/') ||
+        pathname.startsWith('/api/stream/') ||
+        pathname.startsWith('/api/reels/video/'))
     ) {
       return runWithRequestDb(
         env,

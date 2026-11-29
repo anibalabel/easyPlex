@@ -29,14 +29,14 @@ import { toBoolInt } from '../../services/mediaCatalog.js';
 const router = makeAsyncRouter(express.Router());
 router.use('/admin', requireAdminOrModerator);
 
-const uploadLogo = createDiskUpload('branding', { fixedFilename: 'logo.png' });
-const uploadMiniLogo = createDiskUpload('branding', { fixedFilename: 'minilogo.png' });
-const uploadMinimizedLogo = createDiskUpload('branding', { fixedFilename: 'minimizedlogo.png' });
-const uploadEpisodePlaceholder = createDiskUpload('branding', { fixedFilename: 'episode.png' });
-const uploadMediaHome = createDiskUpload('branding', { fixedFilename: 'mediahome.png' });
-const uploadNotifIcon = createDiskUpload('branding', { fixedFilename: 'notificationicon.png' });
-const uploadSplash = createDiskUpload('branding', { preserveExtension: true });
-const uploadBanner = createDiskUpload('branding', { preserveExtension: true });
+const uploadLogo = createDiskUpload('branding', { fixedStem: 'logo', preserveExtension: true });
+const uploadMiniLogo = createDiskUpload('branding', { fixedStem: 'minilogo', preserveExtension: true });
+const uploadMinimizedLogo = createDiskUpload('branding', { fixedStem: 'minimizedlogo', preserveExtension: true });
+const uploadEpisodePlaceholder = createDiskUpload('episode', { fixedStem: 'episode', preserveExtension: true });
+const uploadMediaHome = createDiskUpload('mediahome', { fixedStem: 'mediahome', preserveExtension: true });
+const uploadNotifIcon = createDiskUpload('branding', { fixedStem: 'notificationicon', preserveExtension: true });
+const uploadSplash = createDiskUpload('splash', { preserveExtension: true });
+const uploadBanner = createDiskUpload('custombanner', { preserveExtension: true });
 const uploadSettingsImg = createDiskUpload('branding', { preserveExtension: true });
 const uploadApk = createDiskUpload('apk', { fixedFilename: 'app-release.apk', maxSizeMb: 500 });
 const uploadM3u = createDiskUpload('m3u', { preserveExtension: true, maxSizeMb: 50 });
@@ -328,23 +328,29 @@ router.all('/admin/colors/update', requirePermission('settings.update'), async (
 
 // Branding / File Uploads
 router.post('/admin/update/logo', requirePermission('settings.update'), uploadLogo.single('image'), (req, res) => {
+  if (!req.file) return res.status(400).json({ message: 'Image required' });
   return res.json({ status: 200, image_path: publicStorageUrl(req, '/api/image/', 'logo'), message: 'Logo uploaded' });
 });
 router.post('/admin/update/minilogo', requirePermission('settings.update'), uploadMiniLogo.single('image'), (req, res) => {
+  if (!req.file) return res.status(400).json({ message: 'Image required' });
   return res.json({ status: 200, image_path: publicStorageUrl(req, '/api/image/', 'minilogo'), message: 'Mini logo uploaded' });
 });
 router.post('/admin/update/minimizedlogo', requirePermission('settings.update'), uploadMinimizedLogo.single('image'), (req, res) => {
+  if (!req.file) return res.status(400).json({ message: 'Image required' });
   return res.json({ status: 200, image_path: publicStorageUrl(req, '/api/image/', 'minimizedlogo'), message: 'Minimized logo uploaded' });
 });
 router.post('/admin/update/episode', requirePermission('settings.update'), uploadEpisodePlaceholder.single('image'), (req, res) => {
+  if (!req.file) return res.status(400).json({ message: 'Image required' });
   return res.json({ status: 200, image_path: publicStorageUrl(req, '/api/image/', 'episode'), message: 'Episode image uploaded' });
 });
 router.post('/admin/update/mediahome', requirePermission('settings.update'), uploadMediaHome.single('image'), async (req, res) => {
+  if (!req.file) return res.status(400).json({ message: 'Image required' });
   const url = publicStorageUrl(req, '/api/image/', 'mediahome');
   await execute('UPDATE settings SET default_media_placeholder_path_home = ?, updated_at = ?', [url, nowIso()]);
   return res.json({ status: 200, image_path: url, message: 'Media home image uploaded' });
 });
 router.post('/admin/update/notificationicon', requirePermission('settings.update'), uploadNotifIcon.single('image'), (req, res) => {
+  if (!req.file) return res.status(400).json({ message: 'Image required' });
   return res.json({ status: 200, image_path: publicStorageUrl(req, '/api/image/', 'notificationicon'), message: 'Notification icon uploaded' });
 });
 router.post('/admin/update/customBanner', requirePermission('settings.update'), uploadBanner.single('image'), async (req, res) => {

@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 
-const VIDEO_EXT_RE = /\.(mp4|m3u8|mkv|webm|mov|avi|ts|m4v)$/i;
+const VIDEO_EXT_RE = /\.(mp4|m3u8|mkv|webm|mov|avi|m4v)$/i;
 
 const VIDEO_MIME_BY_EXT = {
   '.mp4': 'video/mp4',
@@ -42,6 +42,45 @@ export function buildAppServeUrl(baseUrl, key) {
   const base = String(baseUrl || '').trim().replace(/\/+$/, '');
   const cleanKey = encodeS3Key(key);
   return base ? `${base}/api/video/serve/${cleanKey}` : `/api/video/serve/${cleanKey}`;
+}
+
+export function buildR2VideoServeCandidates(serveKey, { isReelVideo = false } = {}) {
+  const clean = String(serveKey || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!clean) return [];
+
+  const list = [];
+  const push = (...vals) => {
+    for (const val of vals) {
+      const k = String(val || '').replace(/^\/+/, '');
+      if (k && !list.includes(k)) list.push(k);
+    }
+  };
+  const baseName = path.posix.basename(clean);
+
+  if (isReelVideo) {
+    if (clean.startsWith('videos/reels/') || clean.startsWith('reels/')) push(clean);
+    push(`videos/reels/${clean}`, `reels_videos/${clean}`, `reels/${clean}`, clean);
+    if (baseName && baseName !== clean) {
+      push(`videos/reels/${baseName}`, `reels_videos/${baseName}`, `reels/${baseName}`);
+    }
+    return list;
+  }
+
+  push(clean);
+  const slashIdx = clean.indexOf('/');
+  if (slashIdx > 0) {
+    const prefix = clean.slice(0, slashIdx).toLowerCase();
+    const rest = clean.slice(slashIdx + 1);
+    if (['movies', 'series', 'animes'].includes(prefix) && rest) {
+      push(rest);
+    }
+  } else {
+    push(`movies/${clean}`, `series/${clean}`, `animes/${clean}`, `videos/${clean}`, `videos/uploads/${clean}`);
+  }
+  if (baseName && baseName !== clean && !clean.startsWith('videos/')) {
+    push(`videos/${baseName}`);
+  }
+  return list;
 }
 
 function hmacSha256(key, data) {
@@ -94,7 +133,7 @@ export function getR2Config(settings = null) {
   }
 
   return {
-    enabled: Boolean(enabled && accessKeyId && secretAccessKey && bucket && endpointOrigin && publicUrl),
+    enabled: Boolean(enabled && accessKeyId && secretAccessKey && bucket && endpointOrigin),
     r2_storage: enabled,
     accessKeyId,
     secretAccessKey,
@@ -147,6 +186,169 @@ export function buildR2DeliveryUrl(cfg, key, settings = null) {
   }
   const base = String(cfg?.publicUrl || '').replace(/\/+$/, '');
   return base ? `${base}/${cleanKey}` : cleanKey;
+}
+
+export const MEDIA_R2_PREFIX_MAP = {
+  movies: 'movies',
+  featured: 'movies',
+  top10: 'movies',
+  series: 'series',
+  animes: 'animes',
+  mangas: 'animes',
+  livetv: 'livetv',
+  casts: 'casts',
+  networks: 'casts',
+  languages: 'languages',
+  avatars: 'avatars',
+  upcoming: 'upcoming',
+  previews: 'previews',
+  preview: 'previews',
+  reels: 'videos/reels',
+  reels_videos: 'videos/reels',
+  reels_thumbs: 'videos/reels/thumbnails',
+  subtitles: 'substitles',
+  substitles: 'substitles',
+  offline_payments: 'offline_payments',
+  offline_proofs: 'offline_payments',
+  credit_proofs: 'credit_payments',
+  credit_payments: 'credit_payments',
+  m3u: 'm3u',
+  apk: 'apk',
+  firebase: 'firebase',
+};
+
+const BRANDING_EXT_FALLBACKS = ['.svg', '.png', '.jpg', '.jpeg', '.webp'];
+
+function buildBrandingSlotKey(cleanName, fallbackFolder = 'images/public') {
+  const lower = cleanName.toLowerCase();
+  const ext = path.posix.extname(cleanName) || '.png';
+  if (/^logo(\.[^.]+)?$/i.test(lower)) return `logo/logo${ext.toLowerCase()}`;
+  if (/^minilogo(\.[^.]+)?$/i.test(lower)) return `miniLogo/miniLogo${ext.toLowerCase()}`;
+  if (/^minimizedlogo(\.[^.]+)?$/i.test(lower)) return `minimizedLogo/minimizedLogo${ext.toLowerCase()}`;
+  if (/^mediahome(\.[^.]+)?$/i.test(lower)) return `mediahome/mediahome${ext.toLowerCase()}`;
+  if (/^notificationicon(\.[^.]+)?$/i.test(lower)) return `notificationIcon/notificationIcon${ext.toLowerCase()}`;
+  if (/^episode(\.[^.]+)?$/i.test(lower)) return `images/episode/episode${ext.toLowerCase()}`;
+  if (/^splash/i.test(lower) || fallbackFolder === 'splash') return `images/splash/${cleanName}`;
+  if (/^(custombanner|banner)/i.test(lower) || fallbackFolder === 'custombanner') {
+    return `images/custombanner/${cleanName}`;
+  }
+  return `images/public/${cleanName}`;
+}
+
+export function getR2MediaKey(subDir, filename) {
+  const folder = String(subDir || 'misc')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .toLowerCase();
+  const cleanName = path.posix.basename(String(filename || 'file').replace(/\\/g, '/').split('?')[0]);
+
+  if (
+    folder === 'branding' ||
+    folder === 'public' ||
+    folder === 'splash' ||
+    folder === 'custombanner' ||
+    folder === 'episode' ||
+    folder === 'mediahome' ||
+    folder === 'images'
+  ) {
+    return buildBrandingSlotKey(cleanName, folder);
+  }
+
+  const prefix = MEDIA_R2_PREFIX_MAP[folder] || folder || 'misc';
+  return `${prefix}/${cleanName}`;
+}
+
+export function getR2CandidateMediaKeys(subDir, rawFilename, cfg = null) {
+  const raw = String(rawFilename || '').trim();
+  if (!raw) return [];
+
+  const folder = String(subDir || 'misc')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .toLowerCase();
+  const cleanName = path.posix.basename(raw.replace(/\\/g, '/').split('?')[0]);
+  const keys = [];
+  const push = (k) => {
+    const clean = String(k || '').replace(/^\/+/, '');
+    if (clean && !keys.includes(clean)) keys.push(clean);
+  };
+
+  // Extract subpath if DB holds a full R2 URL or multi-segment relative key (e.g. from production panel)
+  const extracted = extractR2Key(raw, cfg);
+  if (extracted && extracted.includes('/') && !/^api\//i.test(extracted)) {
+    push(extracted);
+  } else if (!/^https?:\/\//i.test(raw) && raw.includes('/')) {
+    const cleanRel = raw.replace(/^\/+/, '');
+    if (!/^api\//i.test(cleanRel)) push(cleanRel);
+  }
+
+  push(getR2MediaKey(folder, cleanName));
+
+  // Production branding & avatar extension variants
+  const stem = path.posix.basename(cleanName, path.posix.extname(cleanName)).toLowerCase();
+  if (
+    folder === 'branding' ||
+    folder === 'public' ||
+    folder === 'splash' ||
+    folder === 'custombanner' ||
+    folder === 'episode' ||
+    folder === 'mediahome' ||
+    folder === 'images'
+  ) {
+    if (stem === 'logo') BRANDING_EXT_FALLBACKS.forEach((ext) => push(`logo/logo${ext}`));
+    if (stem === 'minilogo') BRANDING_EXT_FALLBACKS.forEach((ext) => push(`miniLogo/miniLogo${ext}`));
+    if (stem === 'minimizedlogo') BRANDING_EXT_FALLBACKS.forEach((ext) => push(`minimizedLogo/minimizedLogo${ext}`));
+    if (stem === 'mediahome') BRANDING_EXT_FALLBACKS.forEach((ext) => push(`mediahome/mediahome${ext}`));
+    if (stem === 'notificationicon') BRANDING_EXT_FALLBACKS.forEach((ext) => push(`notificationIcon/notificationIcon${ext}`));
+    if (stem === 'episode') BRANDING_EXT_FALLBACKS.forEach((ext) => push(`images/episode/episode${ext}`));
+    if (stem === 'splash' || folder === 'splash') {
+      push(`images/splash/${cleanName}`);
+      BRANDING_EXT_FALLBACKS.forEach((ext) => push(`images/splash/splash${ext}`));
+    }
+    if (stem === 'banner' || stem === 'custombanner' || folder === 'custombanner') {
+      push(`images/custombanner/${cleanName}`);
+      BRANDING_EXT_FALLBACKS.forEach((ext) => push(`images/custombanner/custombanner${ext}`));
+    }
+    push(`images/public/${cleanName}`);
+    push(`public/${cleanName}`);
+    push(cleanName);
+  }
+
+  if (folder === 'avatars' && stem === 'default') {
+    BRANDING_EXT_FALLBACKS.forEach((ext) => push(`users/users${ext}`));
+  }
+
+  // Legacy flat / alternate folder fallbacks
+  push(`${folder}/${cleanName}`);
+  if (folder === 'featured' || folder === 'top10') push(`movies/${cleanName}`);
+  if (folder === 'movies') {
+    push(`featured/${cleanName}`);
+    push(`top10/${cleanName}`);
+  }
+  if (folder === 'mangas') push(`animes/${cleanName}`);
+  if (folder === 'animes') push(`mangas/${cleanName}`);
+  if (folder === 'subtitles') push(`subtitles/${cleanName}`);
+  if (folder === 'substitles') push(`subtitles/${cleanName}`);
+  if (folder === 'reels' || folder === 'reels_videos') {
+    push(`videos/reels/${cleanName}`);
+    push(`reels_videos/${cleanName}`);
+    push(`reels/${cleanName}`);
+  }
+  if (folder === 'reels_thumbs') {
+    push(`videos/reels/thumbnails/${cleanName}`);
+    push(`reels_thumbs/${cleanName}`);
+  }
+  if (folder === 'offline_proofs' || folder === 'offline_payments') {
+    push(`offline_payments/${cleanName}`);
+    push(`offline_proofs/${cleanName}`);
+  }
+  if (folder === 'credit_proofs' || folder === 'credit_payments') {
+    push(`credit_payments/${cleanName}`);
+    push(`offline_payments/${cleanName}`);
+    push(`credit_proofs/${cleanName}`);
+  }
+
+  return keys;
 }
 
 export function extractR2Key(value, cfg = null) {
@@ -283,6 +485,16 @@ export async function headObjectR2(cfg, key) {
   };
 }
 
+export async function getObjectR2(cfg, key, { headers = {}, responseContentType = '', expiresSeconds = 300 } = {}) {
+  const url = presignGetObject(cfg, { key, method: 'GET', responseContentType, expiresSeconds });
+  const res = await fetch(url, { method: 'GET', headers });
+  return {
+    exists: res.status === 200 || res.status === 206,
+    status: res.status,
+    response: res,
+  };
+}
+
 export function presignUploadPart(cfg, { key, uploadId, partNumber, expiresSeconds = 7200 } = {}) {
   return presignS3Url(cfg, {
     method: 'PUT',
@@ -403,24 +615,46 @@ function extractXmlTag(block, tag) {
 }
 
 export async function listObjectsR2(cfg, { prefix = '', maxKeys = 500, videosOnly = true } = {}) {
-  const query = {
-    'list-type': '2',
-    'max-keys': String(Math.min(1000, Math.max(1, Number(maxKeys || 500)))),
-  };
-  if (prefix) query.prefix = prefix;
-
-  const response = await signedS3Fetch(cfg, { method: 'GET', query });
-  const xml = await response.text();
+  const targetLimit = Math.max(1, Number(maxKeys || 500));
+  const pageSize = Math.min(1000, targetLimit);
   const items = [];
-  for (const match of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/gi)) {
-    const block = match[1];
-    const key = extractXmlTag(block, 'Key');
-    if (!key) continue;
-    if (videosOnly && !VIDEO_EXT_RE.test(key)) continue;
-    const size = Number(extractXmlTag(block, 'Size') || 0);
-    const lastModified = extractXmlTag(block, 'LastModified') || null;
-    items.push({ key, size, lastModified });
+  let continuationToken = '';
+  let truncated = false;
+  let pages = 0;
+
+  while (items.length < targetLimit && pages < 20) {
+    pages += 1;
+    const query = {
+      'list-type': '2',
+      'max-keys': String(pageSize),
+    };
+    if (prefix) query.prefix = prefix;
+    if (continuationToken) query['continuation-token'] = continuationToken;
+
+    const response = await signedS3Fetch(cfg, { method: 'GET', query });
+    const xml = await response.text();
+    for (const match of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/gi)) {
+      const block = match[1];
+      const key = extractXmlTag(block, 'Key');
+      if (!key) continue;
+      if (videosOnly && !VIDEO_EXT_RE.test(key)) continue;
+      const size = Number(extractXmlTag(block, 'Size') || 0);
+      const lastModified = extractXmlTag(block, 'LastModified') || null;
+      items.push({ key, size, lastModified });
+      if (items.length >= targetLimit) break;
+    }
+
+    const isTruncated = extractXmlTag(xml, 'IsTruncated').toLowerCase() === 'true';
+    const nextToken = extractXmlTag(xml, 'NextContinuationToken');
+    if (isTruncated && nextToken && items.length < targetLimit) {
+      continuationToken = nextToken;
+    } else {
+      truncated = isTruncated;
+      break;
+    }
   }
+
+  items.truncated = truncated;
   return items;
 }
 

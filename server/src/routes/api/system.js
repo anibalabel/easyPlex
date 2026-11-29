@@ -36,6 +36,7 @@ import {
   sanitizePublicSettings,
 } from '../../services/playback.js';
 import {
+  buildR2VideoServeCandidates,
   getR2Config,
   guessVideoMimeType,
   headObjectR2,
@@ -76,8 +77,84 @@ function parseListSetting(val) {
 }
 
 function sendSafeSubpath(res, baseSubDir, rawSubpath, fallbackFlag = null) {
-  const rel = path.basename(String(rawSubpath || '').replace(/^\/+/, ''));
-  return sendStoredFile(res, baseSubDir, rel, fallbackFlag);
+  const clean = String(rawSubpath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  const safeName = clean.split('/').some((seg) => seg === '..' || seg === '.') ? '' : clean;
+  return sendStoredFile(res, baseSubDir, safeName || path.basename(clean), fallbackFlag);
+}
+
+async function serveR2VideoCandidates(req, res, candidateKeys, fallbackFolders, target) {
+  const cleanTarget = sanitizeServePath(target);
+  if (cleanTarget) {
+    try {
+      const settings = await getSettingsRow();
+      const r2Cfg = getR2Config(settings);
+      if (r2Cfg.enabled) {
+        const method = req.method === 'HEAD' ? 'HEAD' : 'GET';
+        for (const cand of candidateKeys) {
+          const head = await headObjectR2(r2Cfg, cand);
+          if (!head.exists) continue;
+
+          const guessed = guessVideoMimeType(cand);
+          const effectiveMime =
+            head.contentType && head.contentType !== 'application/octet-stream' && head.contentType !== 'binary/octet-stream'
+              ? head.contentType
+              : guessed;
+          const isPlaylist = cand.toLowerCase().endsWith('.m3u8');
+
+          res.setHeader('Access-Control-Allow-Origin', '*');
+          res.setHeader('Access-Control-Expose-Headers', 'Accept-Ranges, Content-Length, Content-Range');
+          res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+
+          if (method === 'HEAD') {
+            res.status(200);
+            res.setHeader('Content-Type', effectiveMime);
+            res.setHeader('Accept-Ranges', 'bytes');
+            if (head.contentLength > 0) res.setHeader('Content-Length', String(head.contentLength));
+            if (head.etag) res.setHeader('ETag', head.etag);
+            if (head.lastModified) res.setHeader('Last-Modified', head.lastModified);
+            res.setHeader('Cache-Control', isPlaylist ? 'public, max-age=30' : 'public, max-age=3600');
+            return res.end();
+          }
+
+          if (!isPlaylist && (head.contentLength === 0 || head.contentLength > 20 * 1024 * 1024)) {
+            const signedUrl = presignGetObject(r2Cfg, {
+              key: cand,
+              method: 'GET',
+              responseContentType: guessed !== 'application/octet-stream' ? guessed : effectiveMime,
+              expiresSeconds: 14400,
+            });
+            res.setHeader('Cache-Control', 'no-store');
+            return res.redirect(302, signedUrl);
+          }
+
+          const presigned = presignGetObject(r2Cfg, {
+            key: cand,
+            method: 'GET',
+            responseContentType: guessed !== 'application/octet-stream' ? guessed : '',
+            expiresSeconds: 3600,
+          });
+          const hdrs = req.headers.range ? { Range: String(req.headers.range) } : undefined;
+          const r2Res = await fetch(presigned, { method: 'GET', headers: hdrs });
+          if (r2Res.status === 200 || r2Res.status === 206 || r2Res.status === 304) {
+            const r2Mime = r2Res.headers.get('content-type') || '';
+            res.status(r2Res.status);
+            res.setHeader('Content-Type', r2Mime && r2Mime !== 'application/octet-stream' ? r2Mime : guessed);
+            res.setHeader('Accept-Ranges', r2Res.headers.get('accept-ranges') || 'bytes');
+            for (const h of ['content-length', 'content-range', 'etag', 'last-modified']) {
+              const v = r2Res.headers.get(h);
+              if (v) res.setHeader(h, v);
+            }
+            res.setHeader('Cache-Control', isPlaylist ? 'public, max-age=30' : 'public, max-age=3600');
+            if (!r2Res.body) return res.end();
+            return Readable.fromWeb(r2Res.body).pipe(res);
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[Video Serve R2 Fallback]', err?.message || err);
+    }
+  }
+  return sendSafeSubpath(res, fallbackFolders, target);
 }
 
 // ================= PUBLIC SETTINGS & COLORS =================
@@ -207,14 +284,16 @@ router.get('/api/reels/user/liked', requireAuth, async (req, res) => {
   return res.json({ reels, data: reels });
 });
 
-router.get(['/api/reels/video/:filename', '/api/reels/video/*'], (req, res) => {
+router.all(['/api/reels/video/:filename', '/api/reels/video/*'], async (req, res) => {
   const target = req.params.filename || req.params[0] || '';
-  return sendSafeSubpath(res, 'reels', target);
+  const clean = sanitizeServePath(target);
+  const candidates = buildR2VideoServeCandidates(clean, { isReelVideo: true });
+  return serveR2VideoCandidates(req, res, candidates, ['reels_videos', 'reels'], target);
 });
 
-router.get(['/api/reels/thumbnail/:filename', '/api/reels/thumbnail/*'], (req, res) => {
+router.get(['/api/reels/thumbnail/:filename', '/api/reels/thumbnail/*', '/api/thumbnail/:filename', '/api/thumbnail/*'], (req, res) => {
   const target = req.params.filename || req.params[0] || '';
-  return sendSafeSubpath(res, 'reels_thumbs', target);
+  return sendSafeSubpath(res, 'reels_thumbs', target, fallbackLogo);
 });
 
 router.get('/api/reels/:id', async (req, res) => {
@@ -609,32 +688,35 @@ router.get('/api/webview', async (_req, res) => {
 // ================= MEDIA, IMAGES & STREAM FILE SERVING =================
 const fallbackLogo = true;
 
-router.get('/api/image/logo', (_req, res) => sendStoredFile(res, 'branding', 'logo.png', fallbackLogo));
-router.get('/api/image/minilogo', (_req, res) => sendStoredFile(res, 'branding', 'minilogo.png', fallbackLogo));
+router.get('/api/image/logo', (_req, res) => sendStoredFile(res, ['branding', 'public'], 'logo.png', fallbackLogo));
+router.get('/api/image/minilogo', (_req, res) => sendStoredFile(res, ['branding', 'public'], 'minilogo.png', fallbackLogo));
 router.get('/api/image/minimizedlogo', (_req, res) =>
-  sendStoredFile(res, 'branding', 'minimizedlogo.png', fallbackLogo)
+  sendStoredFile(res, ['branding', 'public'], 'minimizedlogo.png', fallbackLogo)
 );
-router.get('/api/image/episode', (_req, res) => sendStoredFile(res, 'branding', 'episode.png', fallbackLogo));
-router.get('/api/image/mediahome', (_req, res) => sendStoredFile(res, 'branding', 'mediahome.png', fallbackLogo));
+router.get('/api/image/episode', (_req, res) => sendStoredFile(res, ['episode', 'branding'], 'episode.png', fallbackLogo));
+router.get('/api/image/mediahome', (_req, res) => sendStoredFile(res, ['mediahome', 'branding'], 'mediahome.png', fallbackLogo));
 router.get('/api/image/notificationicon', (_req, res) =>
-  sendStoredFile(res, 'branding', 'notificationicon.png', fallbackLogo)
+  sendStoredFile(res, ['branding', 'public'], 'notificationicon.png', fallbackLogo)
 );
 router.get('/api/image/splash', async (_req, res) => {
   const s = await queryOne('SELECT splash_image FROM settings LIMIT 1');
-  const fname = s?.splash_image ? path.basename(s.splash_image) : 'splash.png';
-  return sendStoredFile(res, 'branding', fname, fallbackLogo);
+  const fname = s?.splash_image ? path.basename(s.splash_image.split('?')[0]) : 'splash.png';
+  return sendStoredFile(res, ['splash', 'branding'], fname, fallbackLogo);
 });
 router.get('/api/image/custombanner', async (_req, res) => {
   const s = await queryOne('SELECT custom_banner_image FROM settings LIMIT 1');
-  const fname = s?.custom_banner_image ? path.basename(s.custom_banner_image) : 'banner.png';
-  return sendStoredFile(res, 'branding', fname, fallbackLogo);
+  const fname = s?.custom_banner_image ? path.basename(s.custom_banner_image.split('?')[0]) : 'custombanner.png';
+  return sendStoredFile(res, ['custombanner', 'branding'], fname, fallbackLogo);
 });
 router.get('/api/image/users', (_req, res) => sendStoredFile(res, 'avatars', 'default.png', fallbackLogo));
-router.get('/api/image/file/:filename', (req, res) =>
-  sendStoredFile(res, 'branding', path.basename(req.params.filename), fallbackLogo)
+router.get(['/api/image/file/:filename', '/api/public/image/:filename'], (req, res) =>
+  sendStoredFile(res, ['branding', 'splash', 'custombanner', 'public'], path.basename(req.params.filename), fallbackLogo)
 );
 router.get('/api/image/offline/:filename', (req, res) =>
-  sendStoredFile(res, 'offline_payments', path.basename(req.params.filename), fallbackLogo)
+  sendStoredFile(res, ['offline_payments', 'offline_proofs'], path.basename(req.params.filename), fallbackLogo)
+);
+router.get('/api/image/credit/:filename', (req, res) =>
+  sendStoredFile(res, ['credit_payments', 'credit_proofs', 'offline_payments'], path.basename(req.params.filename), fallbackLogo)
 );
 
 const IMAGE_DIR_MAP = {
@@ -666,87 +748,14 @@ router.get('/api/app-update/download', (_req, res) => sendStoredFile(res, 'apk',
 router.all(['/api/stream/:filename', '/api/video/serve/:filename', '/api/video/serve/*', '/api/video/:filename'], async (req, res) => {
   const target = req.params.filename || req.params[0] || '';
   const serveKey = sanitizeServePath(target);
-  if (serveKey) {
-    try {
-      const settings = await getSettingsRow();
-      const r2Cfg = getR2Config(settings);
-      if (r2Cfg.enabled) {
-        const method = req.method === 'HEAD' ? 'HEAD' : 'GET';
-        const candidates = [serveKey];
-        const baseName = path.posix.basename(serveKey);
-        if (baseName && baseName !== serveKey && !serveKey.includes('/')) {
-          candidates.push(`videos/${baseName}`);
-        }
-        for (const cand of candidates) {
-          const head = await headObjectR2(r2Cfg, cand);
-          if (!head.exists) continue;
-
-          const guessed = guessVideoMimeType(cand);
-          const effectiveMime =
-            head.contentType && head.contentType !== 'application/octet-stream' && head.contentType !== 'binary/octet-stream'
-              ? head.contentType
-              : guessed;
-          const isPlaylist = cand.toLowerCase().endsWith('.m3u8');
-
-          res.setHeader('Access-Control-Allow-Origin', '*');
-          res.setHeader('Access-Control-Expose-Headers', 'Accept-Ranges, Content-Length, Content-Range');
-
-          if (method === 'HEAD') {
-            res.status(200);
-            res.setHeader('Content-Type', effectiveMime);
-            res.setHeader('Accept-Ranges', 'bytes');
-            if (head.contentLength > 0) res.setHeader('Content-Length', String(head.contentLength));
-            if (head.etag) res.setHeader('ETag', head.etag);
-            if (head.lastModified) res.setHeader('Last-Modified', head.lastModified);
-            res.setHeader('Cache-Control', isPlaylist ? 'public, max-age=30' : 'public, max-age=3600');
-            return res.end();
-          }
-
-          // Large video files (> 20 MB) behind Node/LiteSpeed redirect 302 straight to presigned R2 URL
-          // with response-content-type override so LiteSpeed never hits 413 Request Entity Too Large
-          if (!isPlaylist && (head.contentLength === 0 || head.contentLength > 20 * 1024 * 1024)) {
-            const signedUrl = presignGetObject(r2Cfg, {
-              key: cand,
-              method: 'GET',
-              responseContentType: guessed !== 'application/octet-stream' ? guessed : effectiveMime,
-              expiresSeconds: 14400,
-            });
-            res.setHeader('Cache-Control', 'no-store');
-            return res.redirect(302, signedUrl);
-          }
-
-          const presigned = presignGetObject(r2Cfg, {
-            key: cand,
-            method: 'GET',
-            responseContentType: guessed !== 'application/octet-stream' ? guessed : '',
-            expiresSeconds: 3600,
-          });
-          const hdrs = req.headers.range ? { Range: String(req.headers.range) } : undefined;
-          const r2Res = await fetch(presigned, { method: 'GET', headers: hdrs });
-          if (r2Res.status === 200 || r2Res.status === 206 || r2Res.status === 304) {
-            const r2Mime = r2Res.headers.get('content-type') || '';
-            res.status(r2Res.status);
-            res.setHeader('Content-Type', r2Mime && r2Mime !== 'application/octet-stream' ? r2Mime : guessed);
-            res.setHeader('Accept-Ranges', r2Res.headers.get('accept-ranges') || 'bytes');
-            for (const h of ['content-length', 'content-range', 'etag', 'last-modified']) {
-              const v = r2Res.headers.get(h);
-              if (v) res.setHeader(h, v);
-            }
-            res.setHeader('Cache-Control', isPlaylist ? 'public, max-age=30' : 'public, max-age=3600');
-            if (!r2Res.body) return res.end();
-            return Readable.fromWeb(r2Res.body).pipe(res);
-          }
-        }
-      }
-    } catch (err) {
-      console.warn('[Video Serve R2 Fallback]', err?.message || err);
-    }
-  }
-  return sendSafeSubpath(res, 'videos', target);
+  const candidates = buildR2VideoServeCandidates(serveKey);
+  return serveR2VideoCandidates(req, res, candidates, 'videos', target);
 });
 
 router.get('/storage/:subDir/*', (req, res) => {
-  return sendSafeSubpath(res, path.basename(req.params.subDir), req.params[0] || '');
+  const subDir = path.basename(req.params.subDir);
+  const rest = String(req.params[0] || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  return sendSafeSubpath(res, subDir, rest ? `${subDir}/${rest}` : '');
 });
 router.get('/storage/:subDir/:filename', (req, res) => {
   return sendStoredFile(res, path.basename(req.params.subDir), path.basename(req.params.filename));

@@ -324,7 +324,7 @@ router.get('/admin/offline-payments/data', requirePermission('offline_payments.v
 router.get('/admin/offline-payments/:id/proof', requirePermission('offline_payments.view'), async (req, res) => {
   const row = await queryOne(`SELECT proof_image FROM offline_payment_requests WHERE id = ?`, [Number(req.params.id)]);
   if (!row?.proof_image) return res.status(404).json({ message: 'Proof not found.' });
-  return sendStoredFile(res, 'offline_proofs', row.proof_image);
+  return sendStoredFile(res, ['offline_payments', 'offline_proofs'], row.proof_image);
 });
 
 router.post('/admin/offline-payments/:id/approve', requirePermission('offline_payments.approve'), async (req, res) => {
@@ -708,7 +708,7 @@ router.get('/admin/credits/purchase-requests', requirePermission('credits.view')
 router.get('/admin/credits/purchase-requests/:id/proof', requirePermission('credits.view'), async (req, res) => {
   const row = await queryOne(`SELECT proof_image FROM credit_purchase_requests WHERE id = ?`, [Number(req.params.id)]);
   if (!row?.proof_image) return res.status(404).json({ message: 'Proof not found.' });
-  return sendStoredFile(res, 'credit_proofs', row.proof_image);
+  return sendStoredFile(res, ['credit_payments', 'credit_proofs', 'offline_payments'], row.proof_image);
 });
 
 router.post('/admin/credits/purchase-requests/:id/approve', requirePermission('credits.approve'), async (req, res) => {

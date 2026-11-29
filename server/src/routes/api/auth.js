@@ -738,7 +738,18 @@ router.get('/api/users/profile/:user/:code', async (req, res) => {
 router.get('/api/avatar/:avatarid', async (req, res) => {
   const row = await queryOne('SELECT * FROM avatars WHERE id = ?', [Number(req.params.avatarid)]);
   if (!row) return res.status(404).json({ message: 'Avatar not found' });
-  return res.json(row);
+  const settings = await getSettingsRow();
+  const baseUrl = resolveRequestBaseUrl(req);
+  const normalized = { ...row };
+  for (const field of ['avatar', 'avatar_path', 'image', 'image_path', 'url']) {
+    if (typeof normalized[field] === 'string' && normalized[field].trim()) {
+      normalized[field] = buildDeliveryUrl(normalized[field], settings, {
+        fallback: normalized[field],
+        baseUrl,
+      });
+    }
+  }
+  return res.json(normalized);
 });
 
 router.post('/api/user/avatar', requireAuth, uploadAvatar.single('avatar'), async (req, res) => {
