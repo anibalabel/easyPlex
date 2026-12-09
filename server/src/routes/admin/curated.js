@@ -36,33 +36,140 @@ function parseJsonSafe(val, fallback) {
   }
 }
 
+function parseOptionalNumber(val, fallback = null) {
+  if (val === undefined || val === null || String(val).trim() === '') return fallback;
+  const num = Number(val);
+  return Number.isFinite(num) ? num : fallback;
+}
+
+function parseOptionalPosition(val) {
+  const num = parseOptionalNumber(val, null);
+  return num !== null && num > 0 ? Math.trunc(num) : null;
+}
+
+function normalizedFeaturedKind(type) {
+  const s = String(type || '').trim().toLowerCase();
+  if (s === 'movie') return 'movie';
+  if (s === 'serie' || s === 'series') return 'serie';
+  if (s === 'anime') return 'anime';
+  return null;
+}
+
+async function enrichFeaturedRows(rows = []) {
+  if (!Array.isArray(rows) || rows.length === 0) return [];
+  const idsByKind = { movie: new Set(), serie: new Set(), anime: new Set() };
+  for (const row of rows) {
+    if (row.backgroundvideo || !row.featured_id || Number(row.custom)) continue;
+    const kind = normalizedFeaturedKind(row.type);
+    if (kind) idsByKind[kind].add(Number(row.featured_id));
+  }
+
+  const tables = { movie: 'movies', serie: 'series', anime: 'animes' };
+  const bgMap = new Map();
+  await Promise.all(
+    Object.entries(idsByKind).map(async ([kind, idSet]) => {
+      const ids = [...idSet].filter((id) => Number.isFinite(id) && id > 0);
+      if (!ids.length) return;
+      const ph = ids.map(() => '?').join(',');
+      const found = await queryAll(
+        `SELECT id, backgroundvideo FROM ${tables[kind]} WHERE id IN (${ph})`,
+        ids
+      ).catch(() => []);
+      for (const r of found) {
+        if (r.backgroundvideo) bgMap.set(`${kind}:${Number(r.id)}`, r.backgroundvideo);
+      }
+    })
+  );
+
+  return rows.map((row) => {
+    const kind = normalizedFeaturedKind(row.type);
+    const fallbackBg =
+      !row.backgroundvideo && kind && row.featured_id && !Number(row.custom)
+        ? bgMap.get(`${kind}:${Number(row.featured_id)}`) || null
+        : null;
+    return {
+      ...row,
+      premuim: toBoolInt(row.premuim, 0),
+      enable_miniposter: toBoolInt(row.enable_miniposter, 0),
+      custom: toBoolInt(row.custom, 0),
+      backgroundvideo: row.backgroundvideo || fallbackBg || null,
+    };
+  });
+}
+
+function extractFeaturedFields(f = {}) {
+  const title = f.title !== undefined ? String(f.title || '').trim() : undefined;
+  const backdropPath = f.backdrop_path !== undefined ? f.backdrop_path || null : undefined;
+  const backdropTv =
+    f.backdrop_path_tv !== undefined
+      ? f.backdrop_path_tv || backdropPath || null
+      : undefined;
+  return {
+    featured_id: f.featured_id !== undefined ? parseOptionalPosition(f.featured_id) : undefined,
+    title,
+    poster_path: f.poster_path !== undefined ? f.poster_path || null : undefined,
+    release_date: f.release_date !== undefined ? f.release_date || null : undefined,
+    overview: f.overview !== undefined ? f.overview || null : undefined,
+    backdrop_path: backdropPath,
+    backdrop_path_tv: backdropTv,
+    backgroundvideo: f.backgroundvideo !== undefined ? f.backgroundvideo || null : undefined,
+    quality: f.quality !== undefined ? f.quality || null : undefined,
+    vote_average: f.vote_average !== undefined ? parseOptionalNumber(f.vote_average, null) : undefined,
+    type: f.type !== undefined ? String(f.type || 'Movie').trim() || 'Movie' : undefined,
+    genre: f.genre !== undefined ? f.genre || null : undefined,
+    premuim:
+      f.premuim !== undefined || f.premium !== undefined
+        ? toBoolInt(f.premuim ?? f.premium, 0)
+        : undefined,
+    position: f.position !== undefined ? parseOptionalPosition(f.position) : undefined,
+    enable_miniposter:
+      f.enable_miniposter !== undefined ? toBoolInt(f.enable_miniposter, 0) : undefined,
+    miniposter: f.miniposter !== undefined ? f.miniposter || null : undefined,
+    custom: f.custom !== undefined ? toBoolInt(f.custom, 0) : undefined,
+    custom_link: f.custom_link !== undefined ? f.custom_link || null : undefined,
+  };
+}
+
 // ================= FEATURED =================
 router.get('/admin/featured/data', requirePermission('featured.view'), async (req, res) => {
   const page = Math.max(1, Number(req.query.page || 1));
   const perPage = Math.min(100, Math.max(1, Number(req.query.per_page || 20)));
   const q = String(req.query.q || req.query.search || '').trim();
-  const whereSql = q ? 'WHERE title LIKE ? OR type LIKE ?' : '';
-  const params = q ? [`%${q}%`, `%${q}%`] : [];
+  const isNum = /^\d+$/.test(q);
+  const whereSql = q
+    ? `WHERE title LIKE ? OR type LIKE ? OR genre LIKE ?${isNum ? ' OR featured_id = ? OR id = ?' : ''}`
+    : '';
+  const params = q ? [`%${q}%`, `%${q}%`, `%${q}%`, ...(isNum ? [Number(q), Number(q)] : [])] : [];
   return res.json(
     await paginateQuery({
       baseFrom: 'FROM featureds',
       whereSql,
       params,
-      orderBySql: 'position ASC, id ASC',
+      orderBySql: 'CASE WHEN position IS NULL OR position <= 0 THEN 1 ELSE 0 END, position ASC, id ASC',
       page,
       perPage,
+      mapRows: enrichFeaturedRows,
     })
   );
 });
 
 router.get('/admin/featured/available-positions', requirePermission('featured.view'), async (_req, res) => {
-  const used = (await queryAll('SELECT position FROM featureds')).map((r) => Number(r.position));
-  const maxPos = used.length ? Math.max(...used) : 0;
+  const rows = await queryAll('SELECT id, title, position FROM featureds ORDER BY position ASC, id ASC');
+  const occupied = rows
+    .filter((r) => Number(r.position) > 0)
+    .map((r) => ({ id: Number(r.id), title: r.title, position: Number(r.position) }));
+  const used = [...new Set(occupied.map((r) => r.position))];
+  const maxPos = Math.max(20, used.length ? Math.max(...used) : 0);
   const available = [];
-  for (let i = 1; i <= maxPos + 10; i += 1) {
+  for (let i = 1; i <= maxPos; i += 1) {
     if (!used.includes(i)) available.push(i);
   }
-  return res.json({ used, available, next: maxPos + 1 });
+  return res.json({
+    used,
+    occupied,
+    available,
+    next: available[0] || maxPos + 1,
+  });
 });
 
 router.get('/admin/featured/stats', requirePermission('featured.view'), async (_req, res) => {
@@ -73,38 +180,55 @@ router.get('/admin/featured/stats', requirePermission('featured.view'), async (_
 
 router.post('/admin/featured/store', requirePermission('featured.create'), async (req, res) => {
   const f = req.body.featured || req.body;
-  if (!f.title) return res.status(422).json({ status: 422, message: 'Title is required' });
-  const maxPos = (await queryOne('SELECT COALESCE(MAX(position), 0) AS max_pos FROM featureds'))?.max_pos || 0;
+  const parsed = extractFeaturedFields(f);
+  if (!parsed.title) return res.status(422).json({ status: 422, message: 'Title is required' });
+
   const now = nowIso();
-  const ins = await execute(
-    `INSERT INTO featureds (featured_id, title, poster_path, release_date, overview, backdrop_path, backdrop_path_tv, backgroundvideo, quality, vote_average, type, genre, premuim, position, enable_miniposter, miniposter, custom, custom_link, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      f.featured_id ? Number(f.featured_id) : null,
-      String(f.title).trim(),
-      f.poster_path || null,
-      f.release_date || null,
-      f.overview || null,
-      f.backdrop_path || null,
-      f.backdrop_path_tv || f.backdrop_path || null,
-      f.backgroundvideo || null,
-      f.quality || null,
-      f.vote_average != null ? Number(f.vote_average) : null,
-      f.type || 'movie',
-      f.genre || null,
-      toBoolInt(f.premuim ?? f.premium, 0),
-      f.position != null ? Number(f.position) : Number(maxPos) + 1,
-      toBoolInt(f.enable_miniposter, 0),
-      f.miniposter || null,
-      toBoolInt(f.custom, 0),
-      f.custom_link || null,
-      now,
-      now,
-    ]
-  );
+  const created = await runInTransaction(async () => {
+    const maxPos = Number((await queryOne('SELECT COALESCE(MAX(position), 0) AS max_pos FROM featureds'))?.max_pos || 0);
+    const targetPosition = parsed.position || maxPos + 1;
+    const collision = await queryOne('SELECT id FROM featureds WHERE position = ?', [targetPosition]);
+    if (collision) {
+      await execute(
+        'UPDATE featureds SET position = position + 1, updated_at = ? WHERE position >= ? ORDER BY position DESC',
+        [now, targetPosition]
+      );
+    }
+    const ins = await execute(
+      `INSERT INTO featureds (featured_id, title, poster_path, release_date, overview, backdrop_path, backdrop_path_tv, backgroundvideo, quality, vote_average, type, genre, premuim, position, enable_miniposter, miniposter, custom, custom_link, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        parsed.featured_id ?? null,
+        parsed.title,
+        parsed.poster_path ?? null,
+        parsed.release_date ?? null,
+        parsed.overview ?? null,
+        parsed.backdrop_path ?? null,
+        parsed.backdrop_path_tv ?? parsed.backdrop_path ?? null,
+        parsed.backgroundvideo ?? null,
+        parsed.quality ?? null,
+        parsed.vote_average ?? null,
+        parsed.type || 'Movie',
+        parsed.genre ?? null,
+        parsed.premuim ?? 0,
+        targetPosition,
+        parsed.enable_miniposter ?? 0,
+        parsed.miniposter ?? null,
+        parsed.custom ?? 0,
+        parsed.custom_link ?? null,
+        now,
+        now,
+      ]
+    );
+    return queryOne('SELECT * FROM featureds WHERE id = ?', [Number(ins.lastInsertRowid)]);
+  });
+
+  const [enriched] = await enrichFeaturedRows(created ? [created] : []);
   return res.json({
     status: 200,
     message: 'Featured item created',
-    featured: await queryOne('SELECT * FROM featureds WHERE id = ?', [Number(ins.lastInsertRowid)]),
+    featured: enriched || created,
+    final_position: created?.position || null,
+    requested_position: parsed.position || created?.position || null,
   });
 });
 
@@ -112,41 +236,92 @@ router.put('/admin/featured/update/:featured', requirePermission('featured.edit'
   const id = Number(req.params.featured);
   const existing = await queryOne('SELECT * FROM featureds WHERE id = ?', [id]);
   if (!existing) return res.status(404).json({ status: 404, message: 'Featured item not found' });
-  const f = req.body.featured || req.body;
-  await execute(
-    `UPDATE featureds SET featured_id = ?, title = ?, poster_path = ?, release_date = ?, overview = ?, backdrop_path = ?, backdrop_path_tv = ?, backgroundvideo = ?, quality = ?, vote_average = ?, type = ?, genre = ?, premuim = ?, position = ?, enable_miniposter = ?, miniposter = ?, custom = ?, custom_link = ?, updated_at = ? WHERE id = ?`,
-    [
-      f.featured_id !== undefined ? (f.featured_id ? Number(f.featured_id) : null) : existing.featured_id,
-      f.title ?? existing.title,
-      f.poster_path ?? existing.poster_path,
-      f.release_date !== undefined ? f.release_date || null : existing.release_date,
-      f.overview ?? existing.overview,
-      f.backdrop_path ?? existing.backdrop_path,
-      f.backdrop_path_tv ?? existing.backdrop_path_tv,
-      f.backgroundvideo ?? existing.backgroundvideo,
-      f.quality ?? existing.quality,
-      f.vote_average !== undefined ? Number(f.vote_average) : existing.vote_average,
-      f.type ?? existing.type,
-      f.genre ?? existing.genre,
-      f.premuim !== undefined || f.premium !== undefined ? toBoolInt(f.premuim ?? f.premium, existing.premuim) : existing.premuim,
-      f.position !== undefined ? Number(f.position) : existing.position,
-      f.enable_miniposter !== undefined ? toBoolInt(f.enable_miniposter, existing.enable_miniposter) : existing.enable_miniposter,
-      f.miniposter ?? existing.miniposter,
-      f.custom !== undefined ? toBoolInt(f.custom, existing.custom) : existing.custom,
-      f.custom_link ?? existing.custom_link,
-      nowIso(),
-      id,
-    ]
-  );
+  const parsed = extractFeaturedFields(req.body.featured || req.body);
+  if (parsed.title !== undefined && !parsed.title) {
+    return res.status(422).json({ status: 422, message: 'Title is required' });
+  }
+
+  const now = nowIso();
+  const updated = await runInTransaction(async () => {
+    const oldPos = Number(existing.position) > 0 ? Number(existing.position) : null;
+    const targetPosition = parsed.position !== undefined ? parsed.position : oldPos;
+
+    if (targetPosition && targetPosition !== oldPos) {
+      const collision = await queryOne('SELECT id FROM featureds WHERE position = ? AND id != ?', [
+        targetPosition,
+        id,
+      ]);
+      if (collision) {
+        if (oldPos && targetPosition < oldPos) {
+          await execute(
+            'UPDATE featureds SET position = position + 1, updated_at = ? WHERE position >= ? AND position < ? AND id != ? ORDER BY position DESC',
+            [now, targetPosition, oldPos, id]
+          );
+        } else if (oldPos && targetPosition > oldPos) {
+          await execute(
+            'UPDATE featureds SET position = position - 1, updated_at = ? WHERE position > ? AND position <= ? AND id != ? ORDER BY position ASC',
+            [now, oldPos, targetPosition, id]
+          );
+        } else {
+          await execute(
+            'UPDATE featureds SET position = position + 1, updated_at = ? WHERE position >= ? AND id != ? ORDER BY position DESC',
+            [now, targetPosition, id]
+          );
+        }
+      }
+    }
+
+    await execute(
+      `UPDATE featureds SET featured_id = ?, title = ?, poster_path = ?, release_date = ?, overview = ?, backdrop_path = ?, backdrop_path_tv = ?, backgroundvideo = ?, quality = ?, vote_average = ?, type = ?, genre = ?, premuim = ?, position = ?, enable_miniposter = ?, miniposter = ?, custom = ?, custom_link = ?, updated_at = ? WHERE id = ?`,
+      [
+        parsed.featured_id !== undefined ? parsed.featured_id : existing.featured_id,
+        parsed.title !== undefined ? parsed.title : existing.title,
+        parsed.poster_path !== undefined ? parsed.poster_path : existing.poster_path,
+        parsed.release_date !== undefined ? parsed.release_date : existing.release_date,
+        parsed.overview !== undefined ? parsed.overview : existing.overview,
+        parsed.backdrop_path !== undefined ? parsed.backdrop_path : existing.backdrop_path,
+        parsed.backdrop_path_tv !== undefined ? parsed.backdrop_path_tv : existing.backdrop_path_tv,
+        parsed.backgroundvideo !== undefined ? parsed.backgroundvideo : existing.backgroundvideo,
+        parsed.quality !== undefined ? parsed.quality : existing.quality,
+        parsed.vote_average !== undefined ? parsed.vote_average : existing.vote_average,
+        parsed.type !== undefined ? parsed.type : existing.type,
+        parsed.genre !== undefined ? parsed.genre : existing.genre,
+        parsed.premuim !== undefined ? parsed.premuim : existing.premuim,
+        targetPosition ?? existing.position,
+        parsed.enable_miniposter !== undefined ? parsed.enable_miniposter : existing.enable_miniposter,
+        parsed.miniposter !== undefined ? parsed.miniposter : existing.miniposter,
+        parsed.custom !== undefined ? parsed.custom : existing.custom,
+        parsed.custom_link !== undefined ? parsed.custom_link : existing.custom_link,
+        now,
+        id,
+      ]
+    );
+    return queryOne('SELECT * FROM featureds WHERE id = ?', [id]);
+  });
+
+  const [enriched] = await enrichFeaturedRows(updated ? [updated] : []);
   return res.json({
     status: 200,
     message: 'Featured item updated',
-    featured: await queryOne('SELECT * FROM featureds WHERE id = ?', [id]),
+    featured: enriched || updated,
+    final_position: updated?.position || null,
+    requested_position: parsed.position || updated?.position || null,
   });
 });
 
 router.delete('/admin/featured/destroy/:upcoming', requirePermission('featured.delete'), async (req, res) => {
-  await execute('DELETE FROM featureds WHERE id = ?', [Number(req.params.upcoming)]);
+  const id = Number(req.params.upcoming);
+  await runInTransaction(async () => {
+    const existing = await queryOne('SELECT id, position FROM featureds WHERE id = ?', [id]);
+    if (!existing) return;
+    await execute('DELETE FROM featureds WHERE id = ?', [id]);
+    if (Number(existing.position) > 0) {
+      await execute(
+        'UPDATE featureds SET position = position - 1, updated_at = ? WHERE position > ? ORDER BY position ASC',
+        [nowIso(), Number(existing.position)]
+      );
+    }
+  });
   return res.json({ status: 200, message: 'successfully deleted' });
 });
 

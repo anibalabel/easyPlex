@@ -917,3 +917,215 @@ export const OPENSUBTITLES_LANGUAGES = [
   { code: 'ms', name: 'Malay' },
   { code: 'uk', name: 'Ukrainian' },
 ];
+
+const FEATURED_TYPE_LABELS = {
+  movie: 'Movie',
+  serie: 'Serie',
+  anime: 'Anime',
+};
+
+function computeSearchRank(item, queryLower) {
+  if (!queryLower) return item.active ? 0 : 1;
+  const primary = String(item.title || item.name || '').trim().toLowerCase();
+  const original = String(item.original_name || '').trim().toLowerCase();
+  const activePenalty = item.active ? 0 : 10;
+  if (primary === queryLower) return activePenalty;
+  if (primary.startsWith(queryLower)) return 1 + activePenalty;
+  if (original && original === queryLower) return 2 + activePenalty;
+  if (original && original.startsWith(queryLower)) return 3 + activePenalty;
+  return 4 + activePenalty;
+}
+
+async function searchCatalogTable(mediaType, rawQuery, limit) {
+  const cfg = MEDIA_SCHEMAS[mediaType];
+  const q = String(rawQuery || '').trim();
+  const isNumeric = /^\d+$/.test(q) && Number(q) > 0;
+  const params = [];
+  let whereSql = '';
+
+  if (q) {
+    const like = `%${q}%`;
+    const conditions = [`${cfg.titleCol} LIKE ?`, 'original_name LIKE ?'];
+    params.push(like, like);
+    if (isNumeric) {
+      conditions.push('id = ?', 'tmdb_id = ?');
+      params.push(Number(q), Number(q));
+    }
+    whereSql = `WHERE (${conditions.join(' OR ')})`;
+  }
+
+  const starts = `${q}%`;
+  const orderSql = q
+    ? `ORDER BY active DESC, CASE WHEN LOWER(${cfg.titleCol}) = LOWER(?) THEN 0 WHEN LOWER(${cfg.titleCol}) LIKE LOWER(?) THEN 1 ELSE 2 END, id DESC`
+    : 'ORDER BY active DESC, id DESC';
+  const orderParams = q ? [q, starts] : [];
+
+  const rows = await queryAll(
+    `SELECT * FROM ${cfg.table} ${whereSql} ${orderSql} LIMIT ${limit}`,
+    [...params, ...orderParams]
+  );
+  if (!rows.length) return [];
+
+  const ids = rows.map((r) => Number(r.id));
+  const genreRows = await queryAllInChunks(
+    (ph) =>
+      `SELECT mg.${cfg.fkCol} AS owner_id, g.*, mg.id AS pivot_id, mg.genre_id FROM ${cfg.genreTable} mg JOIN genres g ON g.id = mg.genre_id WHERE mg.${cfg.fkCol} IN (${ph}) ORDER BY mg.id ASC`,
+    ids
+  );
+  const genresByOwner = groupRowsByKey(genreRows, 'owner_id');
+
+  let firstVideoByOwner = new Map();
+  let movieVideosByOwner = new Map();
+  if (mediaType === 'movie') {
+    const vidRows = await queryAllInChunks(
+      (ph) =>
+        `SELECT * FROM ${cfg.videoTable} WHERE ${cfg.videoFk} IN (${ph}) ORDER BY COALESCE(position, sort_order, id) ASC`,
+      ids
+    );
+    movieVideosByOwner = groupRowsByKey(vidRows, cfg.videoFk);
+  } else {
+    const epVidRows = await queryAllInChunks(
+      (ph) =>
+        `SELECT s.${cfg.seasonFk} AS owner_id, v.id, v.server, v.quality FROM ${cfg.seasonTable} s INNER JOIN ${cfg.episodeTable} e ON e.${cfg.episodeFk} = s.id INNER JOIN ${cfg.videoTable} v ON v.${cfg.videoFk} = e.id WHERE s.${cfg.seasonFk} IN (${ph}) ORDER BY s.season_number ASC, e.episode_number ASC, COALESCE(v.position, v.sort_order, v.id) ASC`,
+      ids
+    );
+    firstVideoByOwner = groupRowsByKey(epVidRows, 'owner_id');
+  }
+
+  const labelType = FEATURED_TYPE_LABELS[mediaType];
+  return rows.map((row) => {
+    const id = Number(row.id);
+    const genres = genresByOwner.get(id) || [];
+    const videos = mediaType === 'movie' ? movieVideosByOwner.get(id) || [] : firstVideoByOwner.get(id) || [];
+    const firstVideo = videos[0] || null;
+    const displayTitle = row[cfg.titleCol] || row.title || row.name || '';
+    const releaseDate = row[cfg.dateCol] || row.release_date || row.first_air_date || '';
+    const premiumFlag = toBoolInt(row.premuim ?? row.premium, 0);
+
+    return {
+      ...row,
+      id,
+      featured_id: id,
+      title: displayTitle,
+      name: row.name || displayTitle,
+      type: labelType,
+      backdrop_path_tv: row.backdrop_path_tv || row.backdrop_path || '',
+      release_date: releaseDate,
+      first_air_date: row.first_air_date || releaseDate,
+      premuim: premiumFlag,
+      premium: premiumFlag,
+      active: toBoolInt(row.active, 1),
+      genres: genres.map((g) => ({
+        id: g.pivot_id || g.id,
+        genre_id: g.genre_id || g.id,
+        name: g.name,
+        logo_path: g.logo_path || null,
+      })),
+      genre: genres[0]?.name || '',
+      quality: firstVideo?.server || firstVideo?.quality || '',
+      backgroundvideo: row.backgroundvideo || '',
+      videos: mediaType === 'movie' ? videos : undefined,
+    };
+  });
+}
+
+async function searchStreamingTable(rawQuery, limit) {
+  const q = String(rawQuery || '').trim();
+  const isNumeric = /^\d+$/.test(q) && Number(q) > 0;
+  const params = [];
+  let whereSql = '';
+
+  if (q) {
+    const like = `%${q}%`;
+    const conditions = ['name LIKE ?'];
+    params.push(like);
+    if (isNumeric) {
+      conditions.push('id = ?');
+      params.push(Number(q));
+    }
+    whereSql = `WHERE (${conditions.join(' OR ')})`;
+  }
+
+  const starts = `${q}%`;
+  const orderSql = q
+    ? 'ORDER BY active DESC, CASE WHEN LOWER(name) = LOWER(?) THEN 0 WHEN LOWER(name) LIKE LOWER(?) THEN 1 ELSE 2 END, id DESC'
+    : 'ORDER BY active DESC, id DESC';
+  const orderParams = q ? [q, starts] : [];
+
+  const rows = await queryAll(
+    `SELECT * FROM livetvs ${whereSql} ${orderSql} LIMIT ${limit}`,
+    [...params, ...orderParams]
+  );
+  if (!rows.length) return [];
+
+  const ids = rows.map((r) => Number(r.id));
+  const [genreRows, videoRows] = await Promise.all([
+    queryAllInChunks(
+      (ph) =>
+        `SELECT lg.livetv_id AS owner_id, c.id, c.name, lg.id AS pivot_id, lg.category_id FROM livetv_genres lg JOIN categories c ON c.id = lg.category_id WHERE lg.livetv_id IN (${ph}) ORDER BY lg.id ASC`,
+      ids
+    ),
+    queryAllInChunks(
+      (ph) => `SELECT id, livetv_id, server FROM livetv_videos WHERE livetv_id IN (${ph}) ORDER BY COALESCE(sort_order, id) ASC`,
+      ids
+    ),
+  ]);
+
+  const genresByOwner = groupRowsByKey(genreRows, 'owner_id');
+  const videosByOwner = groupRowsByKey(videoRows, 'livetv_id');
+
+  return rows.map((row) => {
+    const id = Number(row.id);
+    const genres = genresByOwner.get(id) || [];
+    const videos = videosByOwner.get(id) || [];
+    const premiumFlag = toBoolInt(row.vip ?? row.premuim ?? row.premium, 0);
+
+    return {
+      ...row,
+      id,
+      featured_id: id,
+      title: row.name || '',
+      name: row.name || '',
+      type: 'Streaming',
+      backdrop_path_tv: row.backdrop_path_tv || row.backdrop_path || '',
+      release_date: '',
+      vote_average: row.vote_average ?? '',
+      vip: premiumFlag,
+      premuim: premiumFlag,
+      premium: premiumFlag,
+      active: toBoolInt(row.active, 1),
+      genres: genres.map((g) => ({ id: g.pivot_id || g.id, category_id: g.category_id || g.id, name: g.name })),
+      genre: genres[0]?.name || '',
+      quality: videos[0]?.server || (Number(row.hls) ? 'HLS' : ''),
+      backgroundvideo: '',
+    };
+  });
+}
+
+/**
+ * Searches movies, series, animes and Live TV records across the database for Featured/Top10 selection.
+ */
+export async function searchFeaturedCatalog(rawQuery = '', { limit = 25, type = 'all' } = {}) {
+  const perTypeLimit = Math.min(50, Math.max(1, Math.trunc(Number(limit) || 25)));
+  const normalizedType = String(type || 'all').trim().toLowerCase();
+
+  const tasks = [];
+  if (normalizedType === 'all' || normalizedType === 'movie') {
+    tasks.push(searchCatalogTable('movie', rawQuery, perTypeLimit));
+  }
+  if (normalizedType === 'all' || normalizedType === 'serie' || normalizedType === 'series') {
+    tasks.push(searchCatalogTable('serie', rawQuery, perTypeLimit));
+  }
+  if (normalizedType === 'all' || normalizedType === 'anime') {
+    tasks.push(searchCatalogTable('anime', rawQuery, perTypeLimit));
+  }
+  if (normalizedType === 'all' || normalizedType === 'streaming' || normalizedType === 'livetv') {
+    tasks.push(searchStreamingTable(rawQuery, perTypeLimit));
+  }
+
+  const groups = await Promise.all(tasks);
+  const queryLower = String(rawQuery || '').trim().toLowerCase();
+  return groups
+    .flat()
+    .sort((a, b) => computeSearchRank(a, queryLower) - computeSearchRank(b, queryLower));
+}

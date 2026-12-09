@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { execute, nowIso, queryAll, queryOne, runInTransaction } from '../../db/mysql.js';
 import { requireAdminOrModerator, requirePermission } from '../../middleware/auth.js';
 import { makeAsyncRouter } from '../../middleware/asyncHandler.js';
+import { searchFeaturedCatalog } from '../../services/mediaCatalog.js';
 
 const router = makeAsyncRouter(Router());
 router.use('/admin', requireAdminOrModerator);
@@ -268,8 +269,11 @@ router.get('/admin/search_comments', async (req, res) => {
   return res.json(await queryAll(`SELECT * FROM comments WHERE comment LIKE ? OR user_name LIKE ? ORDER BY id DESC LIMIT 50`, [q, q]));
 });
 router.get('/admin/search_featured', async (req, res) => {
-  const q = `%${String(req.query?.q || '').trim()}%`;
-  return res.json(await queryAll(`SELECT * FROM featureds WHERE title LIKE ? ORDER BY position ASC LIMIT 50`, [q]));
+  const search = await searchFeaturedCatalog(req.query?.q || '', {
+    type: req.query?.type || 'all',
+    limit: req.query?.limit || 25,
+  });
+  return res.json({ search });
 });
 router.get('/admin/search_top10', async (req, res) => {
   const q = `%${String(req.query?.q || '').trim()}%`;
